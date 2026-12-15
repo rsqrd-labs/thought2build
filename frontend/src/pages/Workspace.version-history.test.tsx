@@ -8,12 +8,12 @@ import {
   getGitHubIntegration,
   getLatestStoryboard,
   getStageEval,
-  getStageVersions,
+  getStageVersionSummaries,
   getWorkspace,
 } from "../services/api"
 import { useStageStore } from "../store/stageStore"
 import { useWorkspaceStore } from "../store/workspaceStore"
-import type { EvalResult, Stage, StageType, StageVersion } from "../types/stage"
+import type { EvalResult, Stage, StageType, StageVersionSummary } from "../types/stage"
 import type { WorkspaceWithStages } from "../types/workspace"
 
 vi.mock("../components/shared/ActionAlert", () => ({
@@ -55,13 +55,13 @@ vi.mock("../services/api", async (importOriginal) => {
     getGitHubIntegration: vi.fn(),
     getLatestStoryboard: vi.fn(),
     getStageEval: vi.fn(),
-    getStageVersions: vi.fn(),
+    getStageVersionSummaries: vi.fn(),
     getWorkspace: vi.fn(),
   }
 })
 
 const mockGetWorkspace = vi.mocked(getWorkspace)
-const mockGetStageVersions = vi.mocked(getStageVersions)
+const mockGetStageVersionSummaries = vi.mocked(getStageVersionSummaries)
 const mockGetStageEval = vi.mocked(getStageEval)
 const mockGetLatestStoryboard = vi.mocked(getLatestStoryboard)
 const mockGetGitHubInstallations = vi.mocked(getGitHubInstallations)
@@ -117,12 +117,12 @@ function makeEval(stage: Stage): EvalResult {
   }
 }
 
-function makeVersions(stage: Stage): StageVersion[] {
+function makeVersions(stage: Stage): StageVersionSummary[] {
   return Array.from({ length: stage.current_version }, (_, index) => ({
     id: `${stage.id}-version-${index + 1}`,
     stage_id: stage.id,
     version: index + 1,
-    content: `Version ${index + 1}`,
+    has_research: false,
     created_by: index === 0 ? "ai" : "user",
     created_at: NOW,
   }))
@@ -132,7 +132,7 @@ async function renderWorkspace(stage: Stage) {
   const workspace = makeWorkspace(stage)
   mockGetWorkspace.mockResolvedValue(workspace)
   mockGetStageEval.mockResolvedValue(makeEval(stage))
-  mockGetStageVersions.mockResolvedValue(makeVersions(stage))
+  mockGetStageVersionSummaries.mockResolvedValue(makeVersions(stage))
 
   render(
     <MemoryRouter initialEntries={["/workspace/ws-1"]}>
@@ -190,7 +190,7 @@ describe("Workspace version-history placement", () => {
       } else {
         expect(screen.queryByText("Version History")).not.toBeInTheDocument()
         expect(document.querySelector(".workspace-right-panel")).not.toBeInTheDocument()
-        expect(mockGetStageVersions).not.toHaveBeenCalled()
+        expect(mockGetStageVersionSummaries).not.toHaveBeenCalled()
       }
     },
   )

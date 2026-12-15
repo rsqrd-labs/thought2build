@@ -6,7 +6,7 @@ const api = vi.hoisted(() => ({
   createWorkspace: vi.fn(),
   deleteWorkspace: vi.fn(),
   getWorkspace: vi.fn(),
-  getWorkspaces: vi.fn(),
+  getWorkspaceSummaries: vi.fn(),
   listTrashedWorkspaces: vi.fn(),
   restoreWorkspace: vi.fn(),
 }))
@@ -50,14 +50,14 @@ describe("useWorkspaceStore", () => {
   })
 
   it("loads workspace lists and always settles loading state", async () => {
-    api.getWorkspaces.mockResolvedValue([workspace("one")])
+    api.getWorkspaceSummaries.mockResolvedValue([workspace("one")])
     await useWorkspaceStore.getState().fetchWorkspaces()
     expect(useWorkspaceStore.getState()).toMatchObject({
       workspaces: [expect.objectContaining({ id: "one" })],
       isLoading: false,
     })
 
-    api.getWorkspaces.mockRejectedValue(new Error("offline"))
+    api.getWorkspaceSummaries.mockRejectedValue(new Error("offline"))
     await useWorkspaceStore.getState().fetchWorkspaces()
     expect(useWorkspaceStore.getState().isLoading).toBe(false)
   })

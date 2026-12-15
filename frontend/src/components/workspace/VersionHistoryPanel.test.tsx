@@ -3,14 +3,14 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { VersionHistoryPanel } from "./VersionHistoryPanel"
-import { getStageVersions } from "../../services/api"
-import type { Stage, StageVersion } from "../../types/stage"
+import { getStageVersionSummaries } from "../../services/api"
+import type { Stage, StageVersionSummary } from "../../types/stage"
 
 vi.mock("../../services/api", () => ({
-  getStageVersions: vi.fn(),
+  getStageVersionSummaries: vi.fn(),
 }))
 
-const mockGet = vi.mocked(getStageVersions)
+const mockGet = vi.mocked(getStageVersionSummaries)
 
 afterEach(() => {
   vi.clearAllMocks()
@@ -23,12 +23,12 @@ const stage = {
   current_version: 2,
 } as unknown as Stage
 
-function version(over: Partial<StageVersion>): StageVersion {
+function version(over: Partial<StageVersionSummary>): StageVersionSummary {
   return {
     id: over.id ?? "v",
     stage_id: "stage-1",
     version: over.version ?? 1,
-    content: "x",
+    has_research: false,
     created_by: "ai",
     created_at: "2026-06-17T10:00:00Z",
     ...over,
@@ -42,7 +42,7 @@ describe("VersionHistoryPanel research provenance (issue #12, Phase 4)", () => {
       version({
         id: "v2",
         version: 2,
-        research_context: "## External Research Context\n…",
+        has_research: true,
         research_sources: [
           { url: "https://fastapi.tiangolo.com/release", title: "FastAPI" },
         ],
@@ -67,7 +67,7 @@ describe("VersionHistoryPanel research provenance (issue #12, Phase 4)", () => {
       version({
         id: "v1",
         version: 1,
-        research_context: "## External Research Context\n…",
+        has_research: true,
         research_sources: [{ url: "https://pytest.org/changelog", title: "pytest" }],
       }),
     ])
@@ -99,7 +99,7 @@ describe("VersionHistoryPanel research provenance (issue #12, Phase 4)", () => {
       version({
         id: "v2",
         version: 2,
-        research_context: "block",
+        has_research: true,
         research_sources: [
           { url: "javascript:alert(1)", title: "evil" },
           { url: "https://safe.example/a", title: "safe" },
@@ -147,11 +147,11 @@ describe("VersionHistoryPanel research provenance (issue #12, Phase 4)", () => {
   })
 
   it("ignores a stale version response after navigating to another stage", async () => {
-    let resolveFirst!: (versions: StageVersion[]) => void
+    let resolveFirst!: (versions: StageVersionSummary[]) => void
     mockGet
       .mockImplementationOnce(
         () =>
-          new Promise<StageVersion[]>((resolve) => {
+          new Promise<StageVersionSummary[]>((resolve) => {
             resolveFirst = resolve
           }),
       )

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { useNavigate, useParams } from "react-router"
 import { CoveragePanel } from "../components/workspace/CoveragePanel"
 import { ConstructionGapsPanel } from "../components/workspace/ConstructionGapsPanel"
@@ -21,7 +21,7 @@ import {
   QUALITY_STATUS_LABEL,
   deriveQualityStatus,
 } from "../components/workspace/QualityBadge"
-import { StageEditor, type StageEditorHandle } from "../components/workspace/StageEditor"
+import type { StageEditorHandle } from "../components/workspace/StageEditor"
 import { StageNavigator } from "../components/workspace/StageNavigator"
 import { StalenessWarning } from "../components/workspace/StalenessWarning"
 import {
@@ -115,6 +115,24 @@ import {
 import { pollForFreshVerdict } from "../utils/constructionVerdict"
 import { AdvisoryFindingsPanel } from "../components/workspace/AdvisoryFindingsPanel"
 import { featureFlags } from "../config/featureFlags"
+
+function importStageEditor() {
+  return import("../components/workspace/StageEditor").then(({ StageEditor }) => ({
+    default: StageEditor,
+  }))
+}
+
+let editorModule: ReturnType<typeof importStageEditor> | undefined
+function loadStageEditor() {
+  return (editorModule ??= importStageEditor())
+}
+
+const StageEditor = lazy(loadStageEditor)
+
+function preloadStageEditor() {
+  // A speculative request can fail offline. Let the actual render retry.
+  void loadStageEditor().catch(() => { editorModule = undefined })
+}
 
 const STAGE_ORDER: StageType[] = ["spec", "plan", "harness", "tasks"]
 
@@ -1162,6 +1180,7 @@ export default function Workspace() {
         return
       }
 
+      preloadStageEditor()
       const stageId = activeStage.id
       if (!activityAlreadyStarted) {
         startGenerationActivity(activeStage, operation, true)
@@ -2892,6 +2911,7 @@ export default function Workspace() {
                   </div>
                   {!diffResult && (
                     <StageEditAction
+                      onEditIntent={preloadStageEditor}
                       stage={activeStage}
                       isEditing={specViewMode === "edit"}
                       onToggleEdit={() =>
@@ -2940,15 +2960,17 @@ export default function Workspace() {
                     }
                   />
                 ) : isActiveStageBusy || (specViewMode === "edit" && !isStageFinalised) ? (
-                  <StageEditor
-                    key={`${activeStage.id}-${activeStage.status}`}
-                    ref={editorRef}
-                    stageId={activeStage.id}
-                    initialContent={activeStage.content ?? ""}
-                    readOnly={workspaceGenerationLock.locked}
-                    readOnlyReason={workspaceLockInlineReason}
-                    onContentChange={handleContentChange}
-                  />
+                  <Suspense fallback={<BrandLoader variant="block" label="Loading editor…" />}>
+                    <StageEditor
+                      key={`${activeStage.id}-${activeStage.status}`}
+                      ref={editorRef}
+                      stageId={activeStage.id}
+                      initialContent={activeStage.content ?? ""}
+                      readOnly={workspaceGenerationLock.locked}
+                      readOnlyReason={workspaceLockInlineReason}
+                      onContentChange={handleContentChange}
+                    />
+                  </Suspense>
                 ) : !activeStage.content?.trim() ? (
                   <StageEmptyState stageType={activeStage.type} creditCost={CREDIT_COSTS.generate} />
                 ) : (
@@ -3013,6 +3035,7 @@ export default function Workspace() {
                     </div>
                   </div>
                   <StageEditAction
+                    onEditIntent={preloadStageEditor}
                     stage={activeStage}
                     isEditing={isEditMode}
                     onToggleEdit={() => setIsEditMode((m) => !m)}
@@ -3070,15 +3093,17 @@ export default function Workspace() {
               </div>
               <div className="stage-card-body">
                 {(isEditMode && !isStageFinalised) || isActiveStageBusy ? (
-                  <StageEditor
-                    key={`${activeStage.id}-${activeStage.status}`}
-                    ref={editorRef}
-                    stageId={activeStage.id}
-                    initialContent={activeStage.content ?? ""}
-                    readOnly={workspaceGenerationLock.locked}
-                    readOnlyReason={workspaceLockInlineReason}
-                    onContentChange={handleContentChange}
-                  />
+                  <Suspense fallback={<BrandLoader variant="block" label="Loading editor…" />}>
+                    <StageEditor
+                      key={`${activeStage.id}-${activeStage.status}`}
+                      ref={editorRef}
+                      stageId={activeStage.id}
+                      initialContent={activeStage.content ?? ""}
+                      readOnly={workspaceGenerationLock.locked}
+                      readOnlyReason={workspaceLockInlineReason}
+                      onContentChange={handleContentChange}
+                    />
+                  </Suspense>
                 ) : !activeStage.content?.trim() ? (
                   <StageEmptyState stageType={activeStage.type} creditCost={CREDIT_COSTS.generate} />
                 ) : activeStage.type === "tasks" ? (

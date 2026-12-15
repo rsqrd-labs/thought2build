@@ -1,15 +1,15 @@
 import { useRef } from "react"
 import { Link } from "react-router"
-import type { Stage, StageStatus, StageType } from "../../types/stage"
-import type { Workspace } from "../../types/workspace"
+import type { StageStatus, StageType } from "../../types/stage"
+import type { DashboardStage, WorkspaceSummary } from "../../types/workspace"
 import { HarnessCoverageChip } from "../workspace/HarnessCoverageChip"
 import { PipelineStageTrack, type PipelineTrackStage } from "../shared/PipelineStageTrack"
 
 interface WorkspaceCardProps {
-  workspace: Workspace & { stages?: Stage[] }
+  workspace: WorkspaceSummary
   index?: number
   isDeleting?: boolean
-  onDelete?: (workspace: Workspace) => void
+  onDelete?: (workspace: WorkspaceSummary) => void
 }
 
 const STAGE_ORDER = ["spec", "plan", "harness", "tasks"] as const
@@ -22,10 +22,10 @@ const STAGE_LABELS: Record<StageType, string> = {
   tasks: "Tasks",
 }
 
-function nextStageForCard(stageMap: Partial<Record<StageType, Stage>>): Stage | null {
+function nextStageForCard(stageMap: Partial<Record<StageType, DashboardStage>>): DashboardStage | null {
   const activeStage = STAGE_ORDER
     .map((type) => stageMap[type])
-    .find((stage): stage is Stage =>
+    .find((stage): stage is DashboardStage =>
       Boolean(stage && ACTIVE_STAGE_STATUSES.includes(stage.status)),
     )
 
@@ -33,10 +33,10 @@ function nextStageForCard(stageMap: Partial<Record<StageType, Stage>>): Stage | 
 
   return STAGE_ORDER
     .map((type) => stageMap[type])
-    .find((stage): stage is Stage => Boolean(stage)) ?? null
+    .find((stage): stage is DashboardStage => Boolean(stage)) ?? null
 }
 
-function actionForStage(stage: Stage | null): string {
+function actionForStage(stage: DashboardStage | null): string {
   if (!stage) return "Open workspace"
   const stageName = STAGE_LABELS[stage.type]
   if (stage.type === "tasks" && stage.status === "finalised") return "Review export"
@@ -46,7 +46,7 @@ function actionForStage(stage: Stage | null): string {
   return `Continue ${stageName}`
 }
 
-function statusLabelForStage(stage: Stage | null): string {
+function statusLabelForStage(stage: DashboardStage | null): string {
   if (!stage) return "Ready"
   if (stage.type === "tasks" && stage.status === "finalised") return "Ready to export"
   if (stage.status === "stale") return "Needs refresh"
@@ -90,7 +90,7 @@ export function WorkspaceCard({
 
   const stageMap = Object.fromEntries(
     (workspace.stages ?? []).map((s) => [s.type, s]),
-  ) as Partial<Record<StageType, Stage>>
+  ) as Partial<Record<StageType, DashboardStage>>
 
   const finalisedCount = STAGE_ORDER.filter(
     (type) => stageMap[type]?.status === "finalised",

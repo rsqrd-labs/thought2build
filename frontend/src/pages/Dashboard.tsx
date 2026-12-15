@@ -28,9 +28,9 @@ import type { RetentionPolicy } from "../types/retention"
 import { useUserStore } from "../store/userStore"
 import { useWorkspaceStore } from "../store/workspaceStore"
 import type { BillingCreditPack } from "../types/billing"
-import type { Stage, StageStatus } from "../types/stage"
+import type { StageStatus } from "../types/stage"
 import type { Template } from "../types/template"
-import type { Workspace, WorkspaceWithStages } from "../types/workspace"
+import type { DashboardStage, WorkspaceSummary } from "../types/workspace"
 
 function useCountUp(target: number | null, duration = 950) {
   const [value, setValue] = useState(0)
@@ -146,16 +146,16 @@ function initialsFor(user: { name: string | null; email: string }): string {
   return (parts.length > 1 ? `${parts[0]}${parts[1]}` : parts[0] ?? fallback).toUpperCase()
 }
 
-function progressForWorkspace(workspace: WorkspaceWithStages): number {
+function progressForWorkspace(workspace: WorkspaceSummary): number {
   const finalised = workspace.stages?.filter((stage) => stage.status === "finalised").length ?? 0
   return Math.round((finalised / PIPELINE_STAGE_ORDER.length) * 100)
 }
 
-function nextStageForWorkspace(workspace: WorkspaceWithStages): Stage | null {
+function nextStageForWorkspace(workspace: WorkspaceSummary): DashboardStage | null {
   const stageMap = Object.fromEntries(workspace.stages.map((stage) => [stage.type, stage]))
   const activeStage = PIPELINE_STAGE_ORDER
     .map((stageId) => stageMap[stageId])
-    .find((stage): stage is Stage =>
+    .find((stage): stage is DashboardStage =>
       Boolean(stage && ACTIVE_STAGE_STATUSES.includes(stage.status)),
     )
 
@@ -167,10 +167,10 @@ function nextStageForWorkspace(workspace: WorkspaceWithStages): Stage | null {
   return PIPELINE_STAGE_ORDER
     .map((stageId) => stageMap[stageId])
     .reverse()
-    .find((stage): stage is Stage => Boolean(stage)) ?? null
+    .find((stage): stage is DashboardStage => Boolean(stage)) ?? null
 }
 
-function nextActionForStage(stage: Stage | null): string {
+function nextActionForStage(stage: DashboardStage | null): string {
   if (!stage) return "Open Workspace"
   const stageName = STAGE_LABELS[stage.type]
   if (stage.type === "tasks" && stage.status === "finalised") return "Review Export"
@@ -180,7 +180,7 @@ function nextActionForStage(stage: Stage | null): string {
   return `Continue ${stageName}`
 }
 
-function statusTextForStage(stage: Stage | null): string {
+function statusTextForStage(stage: DashboardStage | null): string {
   if (!stage) return "Workspace ready"
   if (stage.type === "tasks" && stage.status === "finalised") return "Ready to export"
   if (stage.status === "stale") return `${STAGE_LABELS[stage.type]} needs refresh`
@@ -260,7 +260,7 @@ export default function Dashboard() {
   >(null)
   const [pickedTemplate, setPickedTemplate] = useState<Template | null>(null)
   const [isLoggingOut, setIsLoggingOut] = useState(false)
-  const [workspaceToDelete, setWorkspaceToDelete] = useState<Workspace | null>(null)
+  const [workspaceToDelete, setWorkspaceToDelete] = useState<WorkspaceSummary | null>(null)
   const [deletingWorkspaceId, setDeletingWorkspaceId] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [dashboardNotice, setDashboardNotice] = useState<string | null>(null)
@@ -317,19 +317,18 @@ export default function Dashboard() {
   const firstName = user ? firstDisplayName(user) : null
   const initials = user ? initialsFor(user) : "?"
   const isLow = balance !== null && balance <= 10
-  const typedWorkspaces = workspaces as WorkspaceWithStages[]
 
-  const totalDone = typedWorkspaces.reduce(
+  const totalDone = workspaces.reduce(
     (n, ws) => n + (ws.stages?.filter((s) => s.status === "finalised").length ?? 0),
     0,
   )
-  const activeDrafts = typedWorkspaces.filter((ws) =>
+  const activeDrafts = workspaces.filter((ws) =>
     ws.stages?.some((stage) => ["draft", "in_progress", "stale"].includes(stage.status)),
   ).length
-  const readyToExport = typedWorkspaces.filter((ws) =>
+  const readyToExport = workspaces.filter((ws) =>
     ws.stages?.some((stage) => stage.type === "tasks" && stage.status === "finalised"),
   ).length
-  const latestWorkspace = [...typedWorkspaces].sort(
+  const latestWorkspace = [...workspaces].sort(
     (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime(),
   )[0]
   const latestStage = latestWorkspace ? nextStageForWorkspace(latestWorkspace) : null

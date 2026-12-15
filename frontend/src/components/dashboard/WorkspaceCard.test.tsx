@@ -11,9 +11,9 @@ const makeStage = (type: StageType, status: StageStatus): Stage => ({
   finalised_at: null, review_gate_acknowledged: false, gap_patch_used: false,
   created_at: "", updated_at: "",
 })
-const workspace = (stages?: Stage[]): Workspace & { stages?: Stage[] } => ({
+const workspace = (stages?: Stage[]): Workspace & { stages: Stage[] } => ({
   id: "ws", user_id: "u", name: "My workspace", problem_statement: "Problem",
-  status: "active", created_at: "2026-01-01T00:00:00Z", updated_at: "", stages,
+  status: "active", created_at: "2026-01-01T00:00:00Z", updated_at: "", stages: stages ?? [],
 })
 const renderCard = (stages?: Stage[], extras = {}) => render(
   <MemoryRouter><WorkspaceCard workspace={workspace(stages)} {...extras} /></MemoryRouter>,

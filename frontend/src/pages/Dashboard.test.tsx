@@ -1,8 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import type { Stage } from "../types/stage"
-import type { WorkspaceWithStages } from "../types/workspace"
+import type { DashboardStage, WorkspaceSummary } from "../types/workspace"
 
 const api = vi.hoisted(() => ({
   createWorkspace: vi.fn(),
@@ -13,7 +12,7 @@ const api = vi.hoisted(() => ({
   getGitHubIntegration: vi.fn(),
   getRetentionPolicy: vi.fn(),
   getTemplates: vi.fn(),
-  getWorkspaces: vi.fn(),
+  getWorkspaceSummaries: vi.fn(),
   listTrashedWorkspaces: vi.fn(),
   logout: vi.fn(),
   restoreWorkspace: vi.fn(),
@@ -25,28 +24,14 @@ import Dashboard from "./Dashboard"
 import { useUserStore } from "../store/userStore"
 import { useWorkspaceStore } from "../store/workspaceStore"
 
-function stage(type: Stage["type"], status: Stage["status"]): Stage {
-  return {
-    id: `${type}-stage`,
-    workspace_id: "workspace-1",
-    type,
-    content: "content",
-    status,
-    current_version: 1,
-    finalised_at: status === "finalised" ? "2026-01-01T00:00:00Z" : null,
-    review_gate_acknowledged: false,
-    gap_patch_used: false,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-02T00:00:00Z",
-  }
+function stage(type: DashboardStage["type"], status: DashboardStage["status"]): DashboardStage {
+  return { id: `${type}-stage`, type, status }
 }
 
-function workspace(stages: Stage[] = []): WorkspaceWithStages {
+function workspace(stages: DashboardStage[] = []): WorkspaceSummary {
   return {
     id: "workspace-1",
-    user_id: "user-1",
     name: "Reliable Launch",
-    problem_statement: "Help teams ship reliable launches",
     status: "active",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-02T00:00:00Z",
@@ -107,7 +92,7 @@ describe("Dashboard", () => {
   })
 
   it("renders the empty launch path and opens contextual creation choices", async () => {
-    api.getWorkspaces.mockResolvedValue([])
+    api.getWorkspaceSummaries.mockResolvedValue([])
     renderDashboard()
 
     expect(await screen.findByText("Your first great brief starts here")).toBeInTheDocument()
@@ -122,7 +107,7 @@ describe("Dashboard", () => {
   })
 
   it("summarises a live pipeline and completes the confirmed trash transition", async () => {
-    api.getWorkspaces.mockResolvedValue([
+    api.getWorkspaceSummaries.mockResolvedValue([
       workspace([
         stage("spec", "finalised"),
         stage("plan", "finalised"),
@@ -148,7 +133,7 @@ describe("Dashboard", () => {
   })
 
   it("surfaces partial summary failures and retries without hiding workspaces", async () => {
-    api.getWorkspaces.mockResolvedValue([workspace([stage("tasks", "finalised")])])
+    api.getWorkspaceSummaries.mockResolvedValue([workspace([stage("tasks", "finalised")])])
     api.getCredits.mockRejectedValueOnce(new Error("credits offline"))
     api.fetchBillingHistory.mockRejectedValueOnce(new Error("history offline"))
     renderDashboard()
@@ -162,7 +147,7 @@ describe("Dashboard", () => {
   })
 
   it("clears local identity even when server logout is unavailable", async () => {
-    api.getWorkspaces.mockResolvedValue([])
+    api.getWorkspaceSummaries.mockResolvedValue([])
     api.logout.mockRejectedValue(new Error("session already gone"))
     renderDashboard()
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }))

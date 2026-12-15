@@ -5,7 +5,7 @@ from uuid import UUID
 from prometheus_client import Counter
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from schemas.stage import StageResponse
+from schemas.stage import StageResponse, StageStatus, StageType
 from services.security.problem_statement_gate import (
     PROBLEM_STATEMENT_MAX_CHARS,
     PROBLEM_STATEMENT_MIN_CHARS,
@@ -200,6 +200,29 @@ class ClarifySubmitRequest(BaseModel):
 
     answers: list[ClarifyingAnswer] = Field(min_length=1)
     mode: Literal["round", "existing"] = "round"
+
+
+class DashboardStage(BaseModel):
+    id: UUID
+    type: StageType
+    status: StageStatus
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class WorkspaceSummaryResponse(BaseModel):
+    """Dashboard fields only, independent of the size of generated documents."""
+
+    id: UUID
+    name: str
+    status: WorkspaceStatus
+    mode: WorkspaceMode
+    created_at: datetime
+    updated_at: datetime
+    stages: list[DashboardStage]
+    coverage_summary: CoverageSummary | None = None
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class WorkspaceResponse(BaseModel):

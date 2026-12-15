@@ -17,6 +17,7 @@ describe("authenticated API endpoint contracts", () => {
 
   it("maps workspace lifecycle calls to their owner-scoped endpoints", async () => {
     await client.getWorkspaces()
+    await client.getWorkspaceSummaries()
     await client.createWorkspace({ name: "New", problem_statement: "A complete problem" })
     await client.getWorkspace("ws")
     await client.updateWorkspace("ws", { name: "Renamed" })
@@ -29,6 +30,7 @@ describe("authenticated API endpoint contracts", () => {
     await client.getRetentionPolicy()
 
     expect(client.api.get).toHaveBeenCalledWith("/workspaces")
+    expect(client.api.get).toHaveBeenCalledWith("/workspaces/summaries")
     expect(client.api.post).toHaveBeenCalledWith("/workspaces", {
       name: "New",
       problem_statement: "A complete problem",
@@ -61,6 +63,8 @@ describe("authenticated API endpoint contracts", () => {
     await client.acknowledgeStaleStage("stage")
     await client.rollbackStage("stage", 3)
     await client.getStageVersions("stage")
+    await client.getStageVersionSummaries("stage")
+    expect(client.api.get).toHaveBeenCalledWith("/stages/stage/version-summaries")
     await client.getStageEval("stage")
     await client.revalidateTasks("stage")
     await client.acceptStageDiff("stage", "replacement", 2)

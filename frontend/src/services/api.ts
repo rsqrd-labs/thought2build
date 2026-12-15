@@ -16,6 +16,7 @@ import type {
 import type {
   CreateWorkspacePayload,
   Workspace,
+  WorkspaceSummary,
   WorkspaceWithStages,
 } from "../types/workspace"
 import type { RetentionPolicy, TrashedWorkspace } from "../types/retention"
@@ -38,6 +39,7 @@ import type {
   RefineResponse,
   Stage,
   StageVersion,
+  StageVersionSummary,
 } from "../types/stage"
 
 interface RetryableRequestConfig extends InternalAxiosRequestConfig {
@@ -532,6 +534,11 @@ export async function completeGoogleCallback(
   return response.data
 }
 
+export async function getWorkspaceSummaries(): Promise<WorkspaceSummary[]> {
+  const response = await api.get<WorkspaceSummary[]>("/workspaces/summaries")
+  return response.data
+}
+
 export async function getWorkspaces(): Promise<Workspace[]> {
   const response = await api.get<Workspace[]>("/workspaces")
   return response.data
@@ -682,6 +689,11 @@ export async function rollbackStage(
   version: number,
 ): Promise<Stage> {
   const response = await api.post<Stage>(`/stages/${id}/rollback`, { version_number: version })
+  return response.data
+}
+
+export async function getStageVersionSummaries(id: string): Promise<StageVersionSummary[]> {
+  const response = await api.get<StageVersionSummary[]>(`/stages/${id}/version-summaries`)
   return response.data
 }
 

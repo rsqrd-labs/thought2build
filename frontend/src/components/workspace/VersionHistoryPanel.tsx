@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 
-import { getStageVersions } from "../../services/api"
-import type { ResearchSource, Stage, StageVersion } from "../../types/stage"
+import { getStageVersionSummaries } from "../../services/api"
+import type { ResearchSource, Stage, StageVersionSummary } from "../../types/stage"
 
 interface VersionHistoryPanelProps {
   stage: Stage
@@ -56,14 +56,14 @@ export function VersionHistoryPanel({
   disabled = false,
   disabledReason,
 }: VersionHistoryPanelProps) {
-  const [versions, setVersions] = useState<StageVersion[] | null>(null)
+  const [versions, setVersions] = useState<StageVersionSummary[] | null>(null)
   const [rolling, setRolling] = useState<number | null>(null)
   const [rollbackError, setRollbackError] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
     setVersions(null)
-    getStageVersions(stage.id)
+    getStageVersionSummaries(stage.id)
       .then((nextVersions) => {
         if (!cancelled) setVersions(nextVersions)
       })
@@ -82,7 +82,7 @@ export function VersionHistoryPanel({
   // so we render the panel when either is true and gate each part below.
   const current = versions.find((v) => v.version === stage.current_version)
   const showHistory = versions.length > 1
-  const currentGrounded = Boolean(current?.research_context)
+  const currentGrounded = Boolean(current?.has_research)
   if (!showHistory && !currentGrounded) return null
 
   async function handleRollback(version: number) {
@@ -166,7 +166,7 @@ export function VersionHistoryPanel({
                   </button>
                 )}
               </div>
-              {v.research_context ? <ResearchProvenance sources={v.research_sources} /> : null}
+              {v.has_research ? <ResearchProvenance sources={v.research_sources} /> : null}
             </li>
           )
         })}
