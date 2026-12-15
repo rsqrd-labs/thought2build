@@ -487,6 +487,7 @@ async def test_cost_metrics_and_logs_exclude_prompt_and_output_content() -> None
         cache_hit=True,
         cross_provider_fallback=True,
     )
+    wrapped.set_request_context(generation_run_id="run-123", chunk_key="product-scope")
     mock_client = _mock_langfuse()
 
     with (
@@ -520,6 +521,9 @@ async def test_cost_metrics_and_logs_exclude_prompt_and_output_content() -> None
     assert finished_fields["elapsed_ms"] >= 0
 
     log_fields = logs_by_event["llm.cost_recorded"].kwargs
+    assert log_fields["generation_run_id"] == "run-123"
+    assert log_fields["chunk"] == "product-scope"
+    assert log_fields["provider_request_id"] == started_fields["provider_request_id"]
     assert log_fields["provider"] == "openai"
     assert log_fields["model_tier"] == "mini"
     assert log_fields["operation"] == "refine.focused"
@@ -552,3 +556,32 @@ async def test_cost_metrics_and_logs_exclude_prompt_and_output_content() -> None
     assert system_prompt not in metrics
     assert user_prompt not in metrics
     assert output not in metrics
+
+
+@pytest.mark.asyncio
+async def test_disabled_tracing_skips_payload_scan_but_keeps_cost_events():
+    client = _mock_langfuse()
+    client.enabled = False
+    wrapped = InstrumentedAdapter(
+        _FakeAdapter(),
+        provider="openai",
+        model="gpt-4o-mini",
+        stage_type="spec",
+        action="generate",
+    )
+    with (
+        patch.object(langfuse_service, "get_langfuse_client", return_value=client),
+        patch("services.llm.instrumented_adapter.redact_sensitive_data") as redact,
+        patch("services.llm.instrumented_adapter.record_llm_cost_event") as metrics,
+        patch(
+            "services.llm.instrumented_adapter.persist_cost_event",
+            new_callable=AsyncMock,
+        ) as persist,
+    ):
+        await wrapped.complete("sys", "user" * 50000, 100)
+    redact.assert_not_called()
+    client.create_generation.assert_not_awaited()
+    metrics.assert_called_once()
+    persist.assert_awaited_once()
+    assert persist.await_args.args[0]["input_tokens"] > 0
+    assert wrapped.last_generation_id is None

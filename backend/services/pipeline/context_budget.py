@@ -10,7 +10,8 @@ class ContextBudgetError(ValueError):
 
 def assert_context_fits(
     provider: str, model: str, system: str, user: str, output_tokens: int
-) -> None:
+) -> int:
+    """Validate the budget and return the same estimate for dispatch metrics."""
     window = model_entry(provider, model).max_context_tokens
     tokens = estimate_tokens(provider, model, system + "\n" + user)
     if tokens is None:
@@ -21,3 +22,4 @@ def assert_context_fits(
             "Split the product scope or use a larger-context route; "
             "no requirements were discarded."
         )
+    return tokens

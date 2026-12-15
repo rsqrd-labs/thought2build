@@ -779,6 +779,59 @@ async def test_parallel_generation_streams_lead_chunk_live() -> None:
     assert not emitted[0].startswith("{")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+async def test_chunk_buffer_keeps_unicode_and_split_sentinel_out_of_live_text(live):
+    chunk = _chunk_specs_for_stage("spec")[0]
+    expected = "## Overview\n" + ("café 🪴 ordered\n" * 100).strip()
+    sentinel = chunk_completion_sentinel("spec", chunk.key)
+    emitted = []
+
+    class Stream:
+        async def stream(self, *args, **kwargs):
+            for offset in range(0, len(expected), 31):
+                yield expected[offset : offset + 31]
+            yield "\n" + sentinel[:5]
+            yield sentinel[5:]
+
+    result = await StageManager()._generate_chunk_once(
+        adapter=Stream(),
+        route=_spec_generate_route(),
+        system_prompt="sys",
+        user_prompt="user",
+        stage_type="spec",
+        chunk=chunk,
+        prior_chunks=[],
+        max_tokens=4000,
+        emit=emitted.append if live else None,
+    )
+    assert result == expected
+    assert "".join(emitted) == (expected if live else "")
+
+
+@pytest.mark.asyncio
+async def test_chunk_buffer_caps_partial_output_across_token_boundary():
+    from services.pipeline import stage_manager as sm
+
+    class Stream:
+        async def stream(self, *args, **kwargs):
+            yield "x" * 499_999
+            yield "été"
+
+    with pytest.raises(sm.IncompleteArtifactError) as exc:
+        await StageManager()._generate_chunk_once(
+            adapter=Stream(),
+            route=_spec_generate_route(),
+            system_prompt="sys",
+            user_prompt="user",
+            stage_type="spec",
+            chunk=_chunk_specs_for_stage("spec")[0],
+            prior_chunks=[],
+            max_tokens=4000,
+        )
+    assert exc.value.partial_content == "x" * 499_999 + "é"
+
+
 def test_chunk_user_prompt_wraps_prior_chunks_as_untrusted_context() -> None:
     chunk = _chunk_specs_for_stage("harness")[1]
     prompt = _chunk_user_prompt(
@@ -1082,6 +1135,20 @@ class _MultiQueryDB:
         entity = _select_entity(statement)
         rendered = str(statement)
         params = statement.compile().params
+        if "WITH inserted_chunk AS" in rendered:
+            # The checkpoint INSERT now lives in a data-modifying CTE. Replay
+            # it using the same first-write-wins model as the real DB.
+            from sqlalchemy.sql import visitors
+            from sqlalchemy.sql.dml import Insert
+
+            insert = next(
+                node for node in visitors.iterate(statement) if isinstance(node, Insert)
+            )
+            before = len(self._generation_chunks)
+            await self.execute(insert)
+            run = self._generation_runs[-1]
+            run.completed_parts += len(self._generation_chunks) - before
+            return _FakeResult(run.completed_parts)
         if table_name == "stage_generation_chunks":
             if statement.__class__.__name__ == "Insert":
                 run_id = params["generation_run_id"]
@@ -1122,8 +1189,6 @@ class _MultiQueryDB:
                 self._generation_runs[-1] if self._generation_runs else None
             )
         if entity is StageGenerationChunk:
-            if "count(stage_generation_chunks.id)" in rendered:
-                return _FakeResult(len(self._generation_chunks))
             rows = sorted(self._generation_chunks, key=lambda row: row.ordinal)
             return _FakeResult(many=rows)
         # The inline structural eval (issue #27 Phase 1) looks up the version's
@@ -6233,6 +6298,54 @@ def test_partial_chunk_prompt_strips_whole_document_contract() -> None:
     assert chunk_completion_sentinel("spec", chunk.key) in prompt
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_system", [True, False])
+async def test_chunk_dispatch_uses_exact_rendered_prefix(monkeypatch, cache_system):
+    from config import settings
+    from services.llm.anthropic_adapter import _user_content
+    from services.llm.prompt_cache import current_user_prefix_cache_hint
+
+    monkeypatch.setattr(settings, "llm_prompt_cache_enabled", True)
+    base = "x" * 9000 + _base_prompt_with_contract()
+    chunk = _chunk_specs_for_stage("spec")[0]
+
+    class Adapter:
+        async def stream(self, system, user, **kwargs):
+            hint = current_user_prefix_cache_hint()
+            blocks = _user_content(user, hint)
+            if cache_system:
+                assert hint == base.split("Before returning, verify")[0].rstrip()
+                assert isinstance(blocks, list)
+                assert blocks[0]["cache_control"]["type"] == "ephemeral"
+                assert "".join(block["text"] for block in blocks) == user
+            else:
+                assert hint is None
+                assert blocks == user
+            yield ""
+            yield _spec_stream_payload(user)
+
+    with (
+        patch("services.pipeline.stage_manager.record_attempt_prompt_tokens") as sizes,
+        patch("services.pipeline.stage_manager.record_pipeline_phase") as phases,
+    ):
+        await StageManager()._generate_chunk_once(
+            adapter=Adapter(),
+            route=_spec_generate_route(),
+            system_prompt="sys",
+            user_prompt=base,
+            stage_type="spec",
+            chunk=chunk,
+            prior_chunks=[],
+            max_tokens=4000,
+            cache_system=cache_system,
+        )
+    sizes.assert_called_once()
+    assert sizes.call_args.args[2] > 0
+    phases.assert_called_once()
+    assert phases.call_args.args[:3] == ("spec", "anthropic", "first_text")
+    assert current_user_prefix_cache_hint() is None
+
+
 def test_whole_document_chunk_prompt_keeps_contract_intact() -> None:
     base = _base_prompt_with_contract()
     full_chunk = _chunk_specs_for_stage("unknown-stage")[0]
@@ -6300,12 +6413,39 @@ async def test_generation_uses_enqueued_snapshot_when_source_changes(monkeypatch
     svc = StageManager(redis_client=_FakeRedis())
     adapter = _CompletionAwareAdapter([])
 
-    async def build(kind, frozen, *args, **kwargs):
+    from contextlib import asynccontextmanager
+
+    import database
+
+    active_sessions = 0
+
+    @asynccontextmanager
+    async def session():
+        nonlocal active_sessions
+        active_sessions += 1
+        try:
+            yield db
+        finally:
+            active_sessions -= 1
+
+    monkeypatch.setattr(database, "AsyncSessionLocal", session)
+    fetch_research = svc._fetch_research_context
+
+    async def research(*args, **kwargs):
+        assert active_sessions == 0
+        return await fetch_research(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_fetch_research_context", research)
+
+    async def build(kind, frozen, prompt_db, *args, **kwargs):
+        assert active_sessions == 0
+        assert prompt_db is None
         assert frozen.problem_statement == original
         workspace.problem_statement = "Changed product requirements after queueing"
         return "sys", "user", "0"
 
     with (
+        patch("services.pipeline.stage_manager.get_structured_logger") as logger,
         patch(
             "services.pipeline.stage_manager.credit_service.deduct",
             AsyncMock(return_value=deduction),
@@ -6319,6 +6459,20 @@ async def test_generation_uses_enqueued_snapshot_when_source_changes(monkeypatch
     assert any('"done": true' in token for token in tokens)
     assert stage.source_identity == identity
     run = db._generation_runs[-1]
+    timing = logger.return_value.info.call_args
+    assert timing.args == ("stage.generation_timing",)
+    assert timing.kwargs["generation_run_id"] == str(run.id)
+    assert timing.kwargs["outcome"] == "succeeded"
+    phases = timing.kwargs["phases_ms"]
+    assert set(phases) == {
+        "pickup_age",
+        "preflight",
+        "research",
+        "prompt_build",
+        "validation",
+        "persistence",
+    }
+    assert timing.kwargs["elapsed_ms"] >= phases["preflight"]
     assert run.input_snapshot["problem_statement"] == original
     assert run.prepared_prompt["system"] == "sys"
     assert run.prepared_prompt["system_hash"]

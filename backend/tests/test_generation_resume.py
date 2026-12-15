@@ -108,7 +108,9 @@ class _PhaseSpy:
         self.parts.append((done, total))
 
 
-async def _run_generator(monkeypatch, *, resume_content, stage_type="spec"):
+async def _run_generator(
+    monkeypatch, *, resume_content, checkpoint_seed=None, stage_type="spec"
+):
     """Drive _generate_durable_artifact with every provider call stubbed out."""
     generated_keys: list[str] = []
     checkpointed: list[str] = []
@@ -120,7 +122,7 @@ async def _run_generator(monkeypatch, *, resume_content, stage_type="spec"):
 
     async def fake_checkpoint(chunk, ordinal, content, route, retry_count):
         checkpointed.append(chunk.key)
-        return len(checkpointed)
+        return len(checkpoint_seed or {}) + len(checkpointed)
 
     async def fake_phase_change(_next_phase):
         return None
@@ -155,6 +157,7 @@ async def _run_generator(monkeypatch, *, resume_content, stage_type="spec"):
         checkpoint=fake_checkpoint,
         phase_change=fake_phase_change,
         resume_content=resume_content,
+        checkpoint_seed=checkpoint_seed,
     )
     return artifact, generated_keys, checkpointed, phase
 
@@ -204,6 +207,22 @@ def test_resume_regenerates_only_the_missing_chunk(monkeypatch):
         assert banked[key] in artifact.content
     # Progress starts from what was inherited, not from zero.
     assert phase.parts[0] == (len(banked), len(keys))
+
+
+def test_worker_retry_reuses_durable_rows_without_writing_them_again(monkeypatch):
+    keys = _spec_chunk_keys()
+    durable = {key: f"## {key}\ndurable" for key in keys[:-1]}
+    artifact, generated, checkpointed, phase = asyncio.run(
+        _run_generator(
+            monkeypatch,
+            resume_content={keys[0]: "older payload"},
+            checkpoint_seed=durable,
+        )
+    )
+    assert generated == checkpointed == [keys[-1]]
+    assert "older payload" not in artifact.content
+    assert all(text in artifact.content for text in durable.values())
+    assert phase.parts[-1] == (len(keys), len(keys))
 
 
 def test_resume_preserves_document_order(monkeypatch):

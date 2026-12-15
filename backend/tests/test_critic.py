@@ -182,6 +182,20 @@ class _MultiQueryDB:
         entity = _select_entity(statement)
         rendered = str(statement)
         params = statement.compile().params
+        if "WITH inserted_chunk AS" in rendered:
+            # The checkpoint INSERT now lives in a data-modifying CTE. Replay
+            # it using the same first-write-wins model as the real DB.
+            from sqlalchemy.sql import visitors
+            from sqlalchemy.sql.dml import Insert
+
+            insert = next(
+                node for node in visitors.iterate(statement) if isinstance(node, Insert)
+            )
+            before = len(self._generation_chunks)
+            await self.execute(insert)
+            run = self._generation_runs[-1]
+            run.completed_parts += len(self._generation_chunks) - before
+            return _FakeResult(run.completed_parts)
         if table_name == "stage_generation_chunks":
             if statement.__class__.__name__ == "Insert":
                 run_id = params["generation_run_id"]

@@ -393,3 +393,34 @@ def test_call_cap_cannot_exceed_the_provider_budget_the_deadline_grants() -> Non
 
     # The validator enforces this dynamic budget-derived ceiling for every valid
     # deadline/reserve combination.
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reuses_stop_waiter_and_closes_pending_stream():
+    from services.pipeline.generation_runs import GenerationCancelledError
+
+    event = asyncio.Event()
+    control = MagicMock(event=event, provider_seconds_remaining=60)
+    control.raise_if_stopped.side_effect = GenerationCancelledError()
+    closed = asyncio.Event()
+
+    async def events():
+        try:
+            yield "first"
+            yield ""
+            yield "second"
+            event.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    with patch.object(event, "wait", wraps=event.wait) as wait:
+        stream = _watchdog_stream(
+            events(), stage_type="spec", provider="openai", control=control
+        )
+        assert await anext(stream) == "first"
+        assert await anext(stream) == "second"
+        with pytest.raises(GenerationCancelledError):
+            await asyncio.wait_for(anext(stream), timeout=1)
+        wait.assert_awaited_once()
+    assert closed.is_set()
