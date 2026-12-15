@@ -51,6 +51,19 @@ Deploy API and workers from the same generation bundle. The worker checks
 the frozen input identity before reusing a prepared prompt. Drain active
 jobs before switching releases to avoid a bundle mismatch.
 
+## Checkpoints and resumes
+
+Each completed section takes one PostgreSQL statement to save the text and
+increment progress. Only new inserts advance the count. A duplicate keeps
+the first result, and the worker rolls back a late write if the run stopped.
+
+A resume checks the draft version, input identity and ordered section plan.
+PostgreSQL copies the prepared prompt and matching sections into the new
+run before the API queues it. New Redis jobs omit saved section text.
+Workers still accept older jobs with `resume_content` and skip sections
+already saved on the run. An unavailable resume returns a preflight error
+without charging for regeneration. No schema change is required.
+
 ## Development Rollout
 
 - No canary deployment: the app is in development.

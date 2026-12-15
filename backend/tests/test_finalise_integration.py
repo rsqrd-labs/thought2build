@@ -615,3 +615,186 @@ async def test_generation_snapshot_roundtrips_in_postgres(db_engine, seed_data):
         assert run.input_snapshot == frozen
         assert run.input_identity == identity
         assert run.prepared_prompt["system"] == "frozen system"
+
+
+async def test_parallel_checkpoints_are_atomic_and_replay_safe(db_engine, seed_data):
+    from sqlalchemy import event, inspect
+
+    from models import StageGenerationRun
+    from services.pipeline.generation_runs import (
+        GenerationCancelledError,
+        checkpoint_chunk,
+        create_generation_run,
+        load_checkpoint_map,
+        lock_running_run,
+        mark_run_terminal,
+    )
+
+    user_id, _, stage_id = seed_data
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        run = await create_generation_run(
+            db,
+            stage=await db.get(Stage, stage_id),
+            user_id=user_id,
+            action="generate",
+            deduction_ledger_id=None,
+            total_parts=4,
+            input_snapshot={"problem_statement": "large input"},
+        )
+        run_id = run.id
+        await db.commit()
+
+    statements = []
+
+    @event.listens_for(db_engine.sync_engine, "before_cursor_execute")
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    async def save(index, content):
+        async with factory() as db:
+            return await checkpoint_chunk(
+                db,
+                run_id=run_id,
+                chunk_key=f"part-{index}",
+                ordinal=index,
+                content=content,
+                provider="test",
+                model="test",
+                retry_count=0,
+            )
+
+    counts = await asyncio.gather(*(save(i, f"body {i}") for i in range(3)))
+    assert sorted(counts) == [1, 2, 3]
+    assert await save(0, "replacement") == 3
+    assert len(statements) == 4
+    async with factory() as db:
+        run = await lock_running_run(db, run_id)
+        assert {
+            "prepared_prompt",
+            "input_snapshot",
+            "chunk_plan",
+            "input_identity",
+        } <= inspect(run).unloaded
+        assert run.completed_parts == 3
+        await mark_run_terminal(db, run, status="cancelled")
+        await db.commit()
+    with pytest.raises(GenerationCancelledError):
+        await save(3, "late")
+    async with factory() as db:
+        assert await load_checkpoint_map(db, run_id) == {
+            f"part-{i}": f"body {i}" for i in range(3)
+        }
+        assert (await db.get(StageGenerationRun, run_id)).completed_parts == 3
+
+
+@pytest.mark.parametrize("scenario", ["valid", "no_chunks", "wrong_plan"])
+async def test_resume_copies_checkpoints_before_queue_handoff(
+    db_engine, seed_data, monkeypatch, scenario
+):
+    import json
+    from unittest.mock import MagicMock
+
+    from models import StageGenerationChunk, StageGenerationRun
+    from services.pipeline import stage_manager as sm
+    from services.pipeline.generation_runs import (
+        checkpoint_chunk,
+        create_generation_run,
+        mark_run_terminal,
+    )
+    from services.pipeline.input_manifest import cache_identity
+
+    user_id, workspace_id, stage_id = seed_data
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    manager = _manager()
+    plan = [c.key for wave in sm._chunk_waves_for_stage("spec") for c in wave]
+    content = "saved-section-" * 12000
+    prompt = {"system": "system", "user": "prepared-user-content" * 12000}
+    async with factory() as db:
+        stage = await db.get(Stage, stage_id)
+        stage.type = "spec"
+        workspace = await manager._load_workspace(workspace_id, db)
+        workspace.problem_statement = (
+            "Build a task management app for teams to create tasks, assign owners "
+            "and track project status with secure user authentication."
+        )
+        source = await create_generation_run(
+            db,
+            stage=stage,
+            user_id=user_id,
+            action="generate",
+            deduction_ledger_id=None,
+            total_parts=len(plan),
+            chunk_plan=list(reversed(plan)) if scenario == "wrong_plan" else plan,
+            input_identity=cache_identity(workspace, "spec"),
+        )
+        source.prepared_prompt = prompt
+        if scenario != "no_chunks":
+            await checkpoint_chunk(
+                db,
+                run_id=source.id,
+                chunk_key=plan[0],
+                ordinal=0,
+                content=content,
+                provider="original-provider",
+                model="original-model",
+                retry_count=2,
+            )
+        await mark_run_terminal(db, source, status="timed_out")
+        stage.quality_gate_version = stage.current_version
+        stage.quality_gate_payload = {
+            "resumable": True,
+            "resume_source_run_id": str(source.id),
+        }
+        await db.commit()
+
+    admission = MagicMock()
+    admission.release = AsyncMock()
+    admission.handoff_payload.return_value = {}
+    monkeypatch.setattr(sm, "admit_generation", AsyncMock(return_value=admission))
+    monkeypatch.setattr(sm, "sliding_window_check", AsyncMock(return_value=True))
+    monkeypatch.setattr(sm, "generation_worker_readiness_enforced", lambda: False)
+    enqueue = AsyncMock()
+    monkeypatch.setattr(manager, "_enqueue_generation_job", enqueue)
+    async with factory() as db:
+        events = manager.generate(stage_id, _FakeUser(user_id), db, action="resume")
+        if scenario != "valid":
+            with pytest.raises(sm.PreflightError) as exc:
+                await anext(events)
+            assert exc.value.code == (
+                "resume_inputs_changed"
+                if scenario == "wrong_plan"
+                else "resume_unavailable"
+            )
+            enqueue.assert_not_awaited()
+            assert (await db.get(Stage, stage_id)).status == "draft"
+            assert (await db.scalars(select(StageGenerationRun.id))).all() == [
+                source.id
+            ]
+            return
+        started = json.loads(await anext(events))["generation_started"]
+        await events.aclose()
+
+    payload, run_id = enqueue.await_args.args
+    assert payload["free"] and "resume_content" not in payload
+    assert len(json.dumps(payload)) < 4096
+    assert started["generation_id"] == str(run_id)
+    async with factory() as db:
+        run = await db.get(StageGenerationRun, run_id)
+        assert run.resume_source_run_id == source.id
+        assert run.prepared_prompt == prompt
+        assert run.completed_parts == 1
+        assert run.deduction_ledger_id is None
+        chunk = (
+            await db.scalars(
+                select(StageGenerationChunk).where(
+                    StageGenerationChunk.generation_run_id == run_id
+                )
+            )
+        ).one()
+        assert chunk.content == content
+        assert (chunk.provider, chunk.model, chunk.retry_count) == (
+            "original-provider",
+            "original-model",
+            2,
+        )

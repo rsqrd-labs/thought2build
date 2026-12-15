@@ -9,10 +9,10 @@ from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import Select, delete, func, select, update
+from sqlalchemy import Select, delete, func, literal, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 
 from config import settings
 from models import Stage, StageGenerationChunk, StageGenerationRun, StageVersion
@@ -305,27 +305,34 @@ async def checkpoint_chunk(
         )
         .on_conflict_do_nothing(index_elements=["generation_run_id", "chunk_key"])
     )
-    await db.execute(statement)
-    completed = int(
-        (
-            await db.execute(
-                select(func.count(StageGenerationChunk.id)).where(
-                    StageGenerationChunk.generation_run_id == run_id
-                )
-            )
-        ).scalar_one()
-    )
+    # Counting the RETURNING rows gives exactly 0 or 1, even for concurrent
+    # replays. Increment under the run row lock so sibling completions cannot
+    # replace one another's progress with a stale table count.
+    inserted = statement.returning(StageGenerationChunk.id).cte("inserted_chunk")
+    increment = select(func.count()).select_from(inserted).scalar_subquery()
     now = datetime.now(UTC)
-    await db.execute(
-        update(StageGenerationRun)
-        .where(
-            StageGenerationRun.id == run_id,
-            StageGenerationRun.status == "running",
+    completed = (
+        await db.execute(
+            update(StageGenerationRun)
+            .where(
+                StageGenerationRun.id == run_id,
+                StageGenerationRun.status == "running",
+            )
+            .values(
+                completed_parts=StageGenerationRun.completed_parts + increment,
+                heartbeat_at=now,
+                updated_at=now,
+            )
+            .returning(StageGenerationRun.completed_parts)
+            .execution_options(synchronize_session=False)
         )
-        .values(completed_parts=completed, heartbeat_at=now, updated_at=now)
-    )
+    ).scalar_one_or_none()
+    if completed is None:
+        # The insert and progress update must either both commit or both vanish.
+        await db.rollback()
+        raise GenerationCancelledError()
     await db.commit()
-    return completed
+    return int(completed)
 
 
 async def load_checkpoint_content(db: AsyncSession, run_id: UUID) -> str:
@@ -350,6 +357,13 @@ async def load_checkpoint_map(db: AsyncSession, run_id: UUID) -> dict[str, str]:
         (
             await db.execute(
                 select(StageGenerationChunk)
+                .options(
+                    load_only(
+                        StageGenerationChunk.chunk_key,
+                        StageGenerationChunk.content,
+                        raiseload=True,
+                    )
+                )
                 .where(StageGenerationChunk.generation_run_id == run_id)
                 .order_by(StageGenerationChunk.ordinal)
             )
@@ -364,23 +378,10 @@ async def load_checkpoint_map(db: AsyncSession, run_id: UUID) -> dict[str, str]:
     }
 
 
-async def load_resume_seed(
+async def load_resume_source(
     db: AsyncSession, *, stage: Stage
-) -> tuple[UUID, dict[str, str], list[str]] | None:
-    """Return ``(source_run_id, {chunk_key: content}, planned_keys)`` to resume.
-
-    The stage's own quality gate is the authority on whether a resume is offered,
-    not a "most recent failed run" scan: ``quality_gate_version`` already pins the
-    payload to a specific stage version, so a stage that has since been
-    regenerated, edited, or finalised stops advertising the resume and this
-    returns None. That keeps completed chunks from one attempt from being
-    stitched onto a draft they were never part of.
-
-    Returns None (caller falls back to a normal, charged regenerate) whenever the
-    seed cannot be trusted: no gate, a non-resumable gate, a gate pinned to an
-    older version, a vanished source run, or a source run with no surviving
-    checkpoints.
-    """
+) -> StageGenerationRun | None:
+    """Read only the identity of the run offered by this draft's recovery gate."""
     payload = stage.quality_gate_payload or {}
     if not payload.get("resumable"):
         return None
@@ -393,35 +394,86 @@ async def load_resume_seed(
         source_run_id = UUID(str(raw_run_id))
     except (ValueError, AttributeError, TypeError):
         return None
-    source = (
+    run = StageGenerationRun
+    return (
         await db.execute(
-            select(StageGenerationRun).where(
-                StageGenerationRun.id == source_run_id,
-                StageGenerationRun.stage_id == stage.id,
+            select(run)
+            .options(
+                load_only(run.id, run.input_identity, run.chunk_plan, raiseload=True)
+            )
+            .where(
+                run.id == source_run_id,
+                run.stage_id == stage.id,
+                run.status.in_(TERMINAL_GENERATION_STATUSES),
+                func.jsonb_typeof(run.prepared_prompt) == "object",
             )
         )
     ).scalar_one_or_none()
-    if source is None:
-        return None
-    chunks = (
+
+
+async def copy_resume_checkpoints(db: AsyncSession, run: StageGenerationRun) -> int:
+    """Seed a newly flushed run in its creation transaction, entirely in Postgres.
+
+    The caller holds the stage lock and has verified the source identity and
+    plan. Preserve the actual provider, model and retry attribution. The API
+    never needs the generated text or the prepared prompt in memory or Redis.
+    """
+    if not run.resume_source_run_id or not run.chunk_plan:
+        return 0
+    chunk = StageGenerationChunk
+    source = StageGenerationRun.__table__.alias("resume_source")
+    rows = (
+        select(
+            literal(run.id),
+            chunk.chunk_key,
+            chunk.ordinal,
+            chunk.content,
+            chunk.provider,
+            chunk.model,
+            chunk.retry_count,
+        )
+        .join(source, source.c.id == chunk.generation_run_id)
+        .where(
+            source.c.id == run.resume_source_run_id,
+            source.c.stage_id == run.stage_id,
+            tuple_(chunk.ordinal, chunk.chunk_key).in_(list(enumerate(run.chunk_plan))),
+            func.btrim(chunk.content, " \t\n\r\f\v") != "",
+        )
+    )
+    copied = (
+        insert(chunk)
+        .from_select(
+            [
+                "generation_run_id",
+                "chunk_key",
+                "ordinal",
+                "content",
+                "provider",
+                "model",
+                "retry_count",
+            ],
+            rows,
+        )
+        .returning(chunk.id)
+        .cte("copied_chunks")
+    )
+    count = select(func.count()).select_from(copied).scalar_subquery()
+    return int(
         (
             await db.execute(
-                select(StageGenerationChunk)
-                .where(StageGenerationChunk.generation_run_id == source_run_id)
-                .order_by(StageGenerationChunk.ordinal)
+                update(StageGenerationRun)
+                .where(
+                    StageGenerationRun.id == run.id,
+                    source.c.id == StageGenerationRun.resume_source_run_id,
+                    source.c.stage_id == StageGenerationRun.stage_id,
+                )
+                .values(completed_parts=count, prepared_prompt=source.c.prepared_prompt)
+                .returning(StageGenerationRun.completed_parts)
+                .execution_options(synchronize_session=False)
             )
-        )
-        .scalars()
-        .all()
+        ).scalar_one_or_none()
+        or 0
     )
-    seed = {
-        chunk.chunk_key: chunk.content
-        for chunk in chunks
-        if chunk.content and chunk.content.strip()
-    }
-    if not seed:
-        return None
-    return source_run_id, seed, [str(key) for key in (source.chunk_plan or [])]
 
 
 async def lock_stage_for_run(db: AsyncSession, run: StageGenerationRun) -> Stage:
@@ -436,11 +488,21 @@ async def lock_stage_for_run(db: AsyncSession, run: StageGenerationRun) -> Stage
     ).scalar_one()
 
 
-async def lock_running_run(db: AsyncSession, run_id: UUID) -> StageGenerationRun:
+async def lock_running_run(
+    db: AsyncSession, run_id: UUID, *, include_snapshot: bool = False
+) -> StageGenerationRun:
+    # The normal prompt and version writes only need control fields. A blocked
+    # version also uses the frozen snapshot to record its source identity.
+    query = select(StageGenerationRun).options(
+        defer(StageGenerationRun.prepared_prompt, raiseload=True),
+        defer(StageGenerationRun.input_identity, raiseload=True),
+        defer(StageGenerationRun.chunk_plan, raiseload=True),
+    )
+    if not include_snapshot:
+        query = query.options(defer(StageGenerationRun.input_snapshot, raiseload=True))
     run = (
         await db.execute(
-            select(StageGenerationRun)
-            .where(StageGenerationRun.id == run_id)
+            query.where(StageGenerationRun.id == run_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )

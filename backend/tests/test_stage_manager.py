@@ -779,6 +779,59 @@ async def test_parallel_generation_streams_lead_chunk_live() -> None:
     assert not emitted[0].startswith("{")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+async def test_chunk_buffer_keeps_unicode_and_split_sentinel_out_of_live_text(live):
+    chunk = _chunk_specs_for_stage("spec")[0]
+    expected = "## Overview\n" + ("café 🪴 ordered\n" * 100).strip()
+    sentinel = chunk_completion_sentinel("spec", chunk.key)
+    emitted = []
+
+    class Stream:
+        async def stream(self, *args, **kwargs):
+            for offset in range(0, len(expected), 31):
+                yield expected[offset : offset + 31]
+            yield "\n" + sentinel[:5]
+            yield sentinel[5:]
+
+    result = await StageManager()._generate_chunk_once(
+        adapter=Stream(),
+        route=_spec_generate_route(),
+        system_prompt="sys",
+        user_prompt="user",
+        stage_type="spec",
+        chunk=chunk,
+        prior_chunks=[],
+        max_tokens=4000,
+        emit=emitted.append if live else None,
+    )
+    assert result == expected
+    assert "".join(emitted) == (expected if live else "")
+
+
+@pytest.mark.asyncio
+async def test_chunk_buffer_caps_partial_output_across_token_boundary():
+    from services.pipeline import stage_manager as sm
+
+    class Stream:
+        async def stream(self, *args, **kwargs):
+            yield "x" * 499_999
+            yield "été"
+
+    with pytest.raises(sm.IncompleteArtifactError) as exc:
+        await StageManager()._generate_chunk_once(
+            adapter=Stream(),
+            route=_spec_generate_route(),
+            system_prompt="sys",
+            user_prompt="user",
+            stage_type="spec",
+            chunk=_chunk_specs_for_stage("spec")[0],
+            prior_chunks=[],
+            max_tokens=4000,
+        )
+    assert exc.value.partial_content == "x" * 499_999 + "é"
+
+
 def test_chunk_user_prompt_wraps_prior_chunks_as_untrusted_context() -> None:
     chunk = _chunk_specs_for_stage("harness")[1]
     prompt = _chunk_user_prompt(
@@ -1082,6 +1135,20 @@ class _MultiQueryDB:
         entity = _select_entity(statement)
         rendered = str(statement)
         params = statement.compile().params
+        if "WITH inserted_chunk AS" in rendered:
+            # The checkpoint INSERT now lives in a data-modifying CTE. Replay
+            # it using the same first-write-wins model as the real DB.
+            from sqlalchemy.sql import visitors
+            from sqlalchemy.sql.dml import Insert
+
+            insert = next(
+                node for node in visitors.iterate(statement) if isinstance(node, Insert)
+            )
+            before = len(self._generation_chunks)
+            await self.execute(insert)
+            run = self._generation_runs[-1]
+            run.completed_parts += len(self._generation_chunks) - before
+            return _FakeResult(run.completed_parts)
         if table_name == "stage_generation_chunks":
             if statement.__class__.__name__ == "Insert":
                 run_id = params["generation_run_id"]
@@ -1122,8 +1189,6 @@ class _MultiQueryDB:
                 self._generation_runs[-1] if self._generation_runs else None
             )
         if entity is StageGenerationChunk:
-            if "count(stage_generation_chunks.id)" in rendered:
-                return _FakeResult(len(self._generation_chunks))
             rows = sorted(self._generation_chunks, key=lambda row: row.ordinal)
             return _FakeResult(many=rows)
         # The inline structural eval (issue #27 Phase 1) looks up the version's

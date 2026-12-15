@@ -283,8 +283,6 @@ class InstrumentedAdapter(BaseLLMAdapter):
         bug inside this wrapper cannot break the streaming path either."""
         try:
             latency_ms = int((time.perf_counter() - start) * 1000)
-            redacted_input = redact_sensitive_data({"system": system, "user": user})
-            redacted_output = redact_sensitive_data(output)
             cost_metadata = self._cost_metadata(
                 system=system,
                 user=user,
@@ -308,21 +306,24 @@ class InstrumentedAdapter(BaseLLMAdapter):
             generation_id: str | None = None
             try:
                 client = langfuse_service.get_langfuse_client()
-                generation_id = await client.create_generation(
-                    span_id=self._span_id,
-                    trace_id=self._trace_id,
-                    name=f"{self._provider}.{self._action}",
-                    provider=self._provider,
-                    model=self._model,
-                    input=redacted_input,
-                    output=redacted_output,
-                    metadata={
-                        "stage_type": self._stage_type,
-                        "action": self._action,
-                        "latency_ms": latency_ms,
-                        **cost_metadata,
-                    },
-                )
+                # Disabled tracing should never scan full prompts or outputs.
+                # Cost metrics and the ledger remain active independently.
+                if client.enabled:
+                    generation_id = await client.create_generation(
+                        span_id=self._span_id,
+                        trace_id=self._trace_id,
+                        name=f"{self._provider}.{self._action}",
+                        provider=self._provider,
+                        model=self._model,
+                        input=redact_sensitive_data({"system": system, "user": user}),
+                        output=redact_sensitive_data(output),
+                        metadata={
+                            "stage_type": self._stage_type,
+                            "action": self._action,
+                            "latency_ms": latency_ms,
+                            **cost_metadata,
+                        },
+                    )
             except Exception:
                 logger.error("instrumented_adapter.langfuse.failed", exc_info=True)
             self.last_generation_id = generation_id
