@@ -1,0 +1,61 @@
+"""Opt-in low-traffic deployment. Run both ARQ queues in one Python process.
+
+Each consumer keeps its own Redis queue, health key, concurrency limit, job
+timeouts and crons. They share an event loop, so use the separate processes
+when CPU pressure or fault isolation matters.
+"""
+
+import asyncio
+import signal
+
+from arq.worker import Worker, create_worker
+
+import worker
+from database import async_engine, get_shared_redis
+
+
+async def _serve_lane(lane: Worker) -> None:
+    try:
+        await lane.async_run()
+        # Neither lane is a burst worker. Never leave a half-healthy process
+        # running when the other queue has lost its consumer.
+        raise RuntimeError(f"Consumer exited unexpectedly: {lane.queue_name}")
+    finally:
+        # handle_signals=False makes ARQ cancel and retry active jobs on close.
+        await lane.close()
+
+
+async def run() -> None:
+    worker._initialize_process()
+    try:
+        async with asyncio.TaskGroup() as group:
+            for settings in (worker.WorkerSettings, worker.FastWorkerSettings):
+                lane = create_worker(
+                    settings,
+                    handle_signals=False,
+                    on_startup=worker._start_lane,
+                    on_shutdown=None,
+                )
+                group.create_task(_serve_lane(lane), name=lane.queue_name)
+    finally:
+        # Both consumers have stopped using the shared clients.
+        await worker.close_arq_pool()
+        await get_shared_redis().aclose()
+        await async_engine.dispose()
+
+
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(run())
+    # Individual ARQ signal handlers would overwrite each other.
+    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
