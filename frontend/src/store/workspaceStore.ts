@@ -3,15 +3,15 @@ import {
   createWorkspace,
   deleteWorkspace as deleteWorkspaceRequest,
   getWorkspace,
-  getWorkspaces,
+  getWorkspaceSummaries,
   listTrashedWorkspaces,
   restoreWorkspace as restoreWorkspaceRequest,
 } from "../services/api"
 import type { TrashedWorkspace } from "../types/retention"
-import type { CreateWorkspacePayload, Workspace, WorkspaceWithStages } from "../types/workspace"
+import type { CreateWorkspacePayload, WorkspaceSummary, WorkspaceWithStages } from "../types/workspace"
 
 interface WorkspaceState {
-  workspaces: Workspace[]
+  workspaces: WorkspaceSummary[]
   trashedWorkspaces: TrashedWorkspace[]
   currentWorkspace: WorkspaceWithStages | null
   isLoading: boolean
@@ -33,7 +33,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   fetchWorkspaces: async () => {
     set({ isLoading: true })
     try {
-      const workspaces = await getWorkspaces()
+      const workspaces = await getWorkspaceSummaries()
       set({ workspaces, isLoading: false })
     } catch {
       set({ isLoading: false })

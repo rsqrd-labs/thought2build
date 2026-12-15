@@ -12,7 +12,7 @@ import {
   getGitHubIntegration,
   getLatestStoryboard,
   getStageEval,
-  getStageVersions,
+  getStageVersionSummaries,
   getWorkspace,
   refineStage,
   rejectStageDiff,
@@ -139,7 +139,7 @@ vi.mock("../services/api", async (importOriginal) => {
     getGitHubIntegration: vi.fn(),
     getLatestStoryboard: vi.fn(),
     getStageEval: vi.fn(),
-    getStageVersions: vi.fn(),
+    getStageVersionSummaries: vi.fn(),
     getWorkspace: vi.fn(),
     refineStage: vi.fn(),
     rejectStageDiff: vi.fn(),
@@ -154,7 +154,7 @@ const mockGetGitHubInstallations = vi.mocked(getGitHubInstallations)
 const mockGetGitHubIntegration = vi.mocked(getGitHubIntegration)
 const mockGetLatestStoryboard = vi.mocked(getLatestStoryboard)
 const mockGetStageEval = vi.mocked(getStageEval)
-const mockGetStageVersions = vi.mocked(getStageVersions)
+const mockGetStageVersionSummaries = vi.mocked(getStageVersionSummaries)
 const mockGetWorkspace = vi.mocked(getWorkspace)
 const mockRefineStage = vi.mocked(refineStage)
 const mockRejectStageDiff = vi.mocked(rejectStageDiff)
@@ -268,7 +268,7 @@ beforeEach(() => {
   })
   uiMocks.startStream.mockResolvedValue(null)
   mockGetLatestStoryboard.mockResolvedValue(null)
-  mockGetStageVersions.mockResolvedValue([])
+  mockGetStageVersionSummaries.mockResolvedValue([])
   mockGetGitHubInstallations.mockResolvedValue({
     installations: [],
     on_legacy_oauth: false,
@@ -295,7 +295,7 @@ describe("Workspace Phase 5 remediation", () => {
     await renderWorkspace([makeStage("plan")])
     const user = userEvent.setup()
     await user.click(screen.getByRole("button", { name: /^edit$/i }))
-    await user.click(screen.getByRole("button", { name: /emit unchanged content/i }))
+    await user.click(await screen.findByRole("button", { name: /emit unchanged content/i }))
 
     expect(mockUpdateStageContent).not.toHaveBeenCalled()
   })
@@ -306,7 +306,7 @@ describe("Workspace Phase 5 remediation", () => {
     mockUpdateStageContent.mockResolvedValue({ ...stage, content: uiMocks.editorContent, current_version: 2 })
     await renderWorkspace([stage])
     await userEvent.click(screen.getByRole("button", { name: /^edit$/i }))
-    await userEvent.click(screen.getByRole("button", { name: /emit unchanged content/i }))
+    await userEvent.click(await screen.findByRole("button", { name: /emit unchanged content/i }))
     await waitFor(() => expect(mockUpdateStageContent).toHaveBeenCalledWith(stage.id, uiMocks.editorContent))
   })
 
@@ -315,7 +315,7 @@ describe("Workspace Phase 5 remediation", () => {
     mockUpdateStageContent.mockRejectedValue(new Error("offline"))
     await renderWorkspace([makeStage("plan")])
     await userEvent.click(screen.getByRole("button", { name: /^edit$/i }))
-    await userEvent.click(screen.getByRole("button", { name: /emit unchanged content/i }))
+    await userEvent.click(await screen.findByRole("button", { name: /emit unchanged content/i }))
     await waitFor(() => expect(uiMocks.showAlert).toHaveBeenCalledWith(expect.objectContaining({
       message: "Could not save the latest edit.",
     })))

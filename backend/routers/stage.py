@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db, get_redis
@@ -35,6 +35,7 @@ from schemas.stage import (
     RollbackRequest,
     StageResponse,
     StageVersionResponse,
+    StageVersionSummary,
 )
 from services.credit_service import InsufficientCreditsError
 from services.evals.online_eval import (
@@ -46,7 +47,11 @@ from services.llm.base import ProviderError, ProviderTimeoutError
 from services.llm.generation_estimates import read_generation_estimates
 from services.pipeline.artifact_validator import MissingSectionError
 from services.pipeline.critic import StageQualityGateError
-from services.pipeline.generation_runs import cancel_key, signal_local_cancellation
+from services.pipeline.generation_runs import (
+    cancel_key,
+    generation_status_query,
+    signal_local_cancellation,
+)
 from services.pipeline.stage_manager import (
     PreflightError,
     QualityGateBlockedError,
@@ -175,6 +180,17 @@ async def _load_stage(stage_id: UUID, db: AsyncSession, user_id: UUID) -> Stage:
     return stage
 
 
+async def _require_stage_owner(stage_id: UUID, db: AsyncSession, user_id: UUID) -> None:
+    """Authorize metadata reads without fetching the stage document."""
+    result = await db.execute(
+        select(Stage.id)
+        .join(Workspace, Stage.workspace_id == Workspace.id)
+        .where(Stage.id == stage_id, Workspace.user_id == user_id)
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Stage not found")
+
+
 async def _upstream_spec_content(stage: Stage, db: AsyncSession) -> str:
     """The workspace's SPEC body — the denominator for harness coverage.
 
@@ -282,11 +298,11 @@ async def get_stage_generation(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> GenerationRunResponse | None:
-    await _load_stage(id, db, user.id)
+    await _require_stage_owner(id, db, user.id)
     run = (
         (
             await db.execute(
-                select(StageGenerationRun)
+                generation_status_query()
                 .where(StageGenerationRun.stage_id == id)
                 .order_by(desc(StageGenerationRun.started_at))
                 .limit(1)
@@ -696,6 +712,31 @@ async def override_quality_gate(
             detail=str(exc),
         ) from exc
     return StageResponse.model_validate(stage)
+
+
+@router.get("/{id}/version-summaries", response_model=list[StageVersionSummary])
+async def list_version_summaries(
+    id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[StageVersionSummary]:
+    await _require_stage_owner(id, db, user.id)
+    result = await db.execute(
+        select(
+            StageVersion.id,
+            StageVersion.stage_id,
+            StageVersion.version,
+            StageVersion.created_by,
+            StageVersion.created_at,
+            func.coalesce(StageVersion.research_context != "", False).label(
+                "has_research"
+            ),
+            StageVersion.research_sources,
+        )
+        .where(StageVersion.stage_id == id)
+        .order_by(desc(StageVersion.version))
+    )
+    return [StageVersionSummary.model_validate(row) for row in result.mappings()]
 
 
 @router.get("/{id}/versions", response_model=list[StageVersionResponse])

@@ -1255,6 +1255,13 @@ offline prompt eval suite for prompt changes. The relevant files are:
   local CLI.
 - `.github/workflows/prompt-eval.yml` for the PR gate on prompt changes.
 
+For a technology policy review, update both review dates and advance
+`ASDD_PROMPT_VERSION`. CI compares the tracked prompt files and policy
+against the PR base. It can verify a metadata-only review offline when the
+dates match, both dates advance, the version increases and every other byte
+in those files is identical. Changes to prompt text or policy rules still
+require provider-backed evaluation. Manual runs always require live evidence.
+
 ### When To Run The Eval Suite
 
 - Any structural change to a stage prompt, including a new mandatory section or

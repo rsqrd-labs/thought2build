@@ -28,7 +28,7 @@ export type GenerationRunPhase =
 export interface GenerationRun {
   id: string
   stage_id: string
-  action: "generate" | "regenerate"
+  action: "generate" | "regenerate" | "resume"
   status: GenerationRunStatus
   phase: GenerationRunPhase
   completed_parts: number
@@ -150,6 +150,10 @@ export interface StageVersion {
    */
   research_context?: string | null
   research_sources?: ResearchSource[] | null
+}
+
+export type StageVersionSummary = Omit<StageVersion, "content" | "research_context"> & {
+  has_research: boolean
 }
 
 export interface EvalResult {

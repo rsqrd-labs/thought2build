@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from config import settings
 from models import Stage, User, Workspace
@@ -88,13 +88,31 @@ class WorkspaceService:
         )
         return result.scalar_one()
 
-    async def list_for_user(self, user_id: UUID, db: AsyncSession) -> list[Workspace]:
-        result = await db.execute(
+    async def list_for_user(
+        self, user_id: UUID, db: AsyncSession, *, summary: bool = False
+    ) -> list[Workspace]:
+        stmt = (
             select(Workspace)
             .where(Workspace.user_id == user_id, Workspace.status == "active")
-            .options(selectinload(Workspace.stages))
             .order_by(Workspace.created_at.desc())
         )
+        stages = selectinload(Workspace.stages)
+        if summary:
+            stmt = stmt.options(
+                load_only(
+                    Workspace.id,
+                    Workspace.name,
+                    Workspace.status,
+                    Workspace.mode,
+                    Workspace.created_at,
+                    Workspace.updated_at,
+                    raiseload=True,
+                )
+            )
+            stages = stages.load_only(
+                Stage.id, Stage.workspace_id, Stage.type, Stage.status, raiseload=True
+            )
+        result = await db.execute(stmt.options(stages))
         return list(result.scalars())
 
     async def get(

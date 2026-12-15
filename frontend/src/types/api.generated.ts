@@ -1085,6 +1085,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/stages/{id}/version-summaries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Version Summaries */
+        get: operations["list_version_summaries_stages__id__version_summaries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/stages/{id}/versions": {
         parameters: {
             query?: never;
@@ -1411,6 +1428,23 @@ export interface paths {
         put?: never;
         /** Create Workspace */
         post: operations["create_workspace_workspaces_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/workspaces/summaries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Workspace Summaries */
+        get: operations["list_workspace_summaries_workspaces_summaries_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2216,6 +2250,24 @@ export interface components {
             /** Reason */
             reason: string;
         };
+        /** DashboardStage */
+        DashboardStage: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "locked" | "draft" | "in_progress" | "finalised" | "stale";
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "spec" | "plan" | "harness" | "tasks";
+        };
         /** DiffResponse */
         DiffResponse: {
             /** Base Version */
@@ -2381,7 +2433,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "generate" | "regenerate";
+            action: "generate" | "regenerate" | "resume";
             /** Cancel Requested At */
             cancel_requested_at?: string | null;
             /** Completed Parts */
@@ -3179,6 +3231,35 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** StageVersionSummary */
+        StageVersionSummary: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Created By
+             * @enum {string}
+             */
+            created_by: "user" | "ai";
+            /** Has Research */
+            has_research: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Research Sources */
+            research_sources: components["schemas"]["ResearchSourceResponse"][] | null;
+            /**
+             * Stage Id
+             * Format: uuid
+             */
+            stage_id: string;
+            /** Version */
+            version: number;
+        };
         /**
          * StoryboardDetail
          * @description Full owner view of a single Storyboard version.
@@ -3698,6 +3779,42 @@ export interface components {
              * Format: uuid
              */
             user_id: string;
+        };
+        /**
+         * WorkspaceSummaryResponse
+         * @description Dashboard fields only, independent of the size of generated documents.
+         */
+        WorkspaceSummaryResponse: {
+            coverage_summary?: components["schemas"]["CoverageSummary"] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "standard" | "demo_day";
+            /** Name */
+            name: string;
+            /** Stages */
+            stages: components["schemas"]["DashboardStage"][];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "archived";
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** WorkspaceUpdate */
         WorkspaceUpdate: {
@@ -5057,6 +5174,37 @@ export interface operations {
             };
         };
     };
+    list_version_summaries_stages__id__version_summaries_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageVersionSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_versions_stages__id__versions_get: {
         parameters: {
             query?: never;
@@ -5605,6 +5753,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_workspace_summaries_workspaces_summaries_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSummaryResponse"][];
                 };
             };
         };

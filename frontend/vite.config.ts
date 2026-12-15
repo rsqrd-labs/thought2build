@@ -5,6 +5,8 @@ import { defineConfig } from "vitest/config"
 export default defineConfig({
   plugins: [react()],
   build: {
+    // The budget check walks static imports to catch an eager editor dependency.
+    manifest: true,
     // Vite 8 bundles with rolldown (no esbuild) and defaults
     // build.target to "baseline-widely-available" (≈ Chrome/Edge 107,
     // Firefox 104, Safari 16). We pin it explicitly rather than inherit

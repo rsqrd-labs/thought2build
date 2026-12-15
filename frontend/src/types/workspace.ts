@@ -108,6 +108,13 @@ export interface Workspace {
   coverage_summary?: CoverageSummary | null
 }
 
+export type DashboardStage = Pick<Stage, "id" | "type" | "status">
+
+export type WorkspaceSummary = Pick<
+  Workspace,
+  "id" | "name" | "status" | "mode" | "created_at" | "updated_at" | "coverage_summary"
+> & { stages: DashboardStage[] }
+
 export interface WorkspaceWithStages extends Workspace {
   stages: Stage[]
 }

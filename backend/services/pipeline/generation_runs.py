@@ -9,9 +9,10 @@ from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from config import settings
 from models import Stage, StageGenerationChunk, StageGenerationRun, StageVersion
@@ -48,6 +49,33 @@ class GenerationDeadlineExceeded(GenerationStoppedError):
 
 def cancel_key(run_id: UUID) -> str:
     return f"{_CANCEL_KEY_PREFIX}{run_id}"
+
+
+def generation_status_query() -> Select[tuple[StageGenerationRun]]:
+    """Shared by SSE and reconnect polling. Never load frozen inputs or prompts."""
+    run = StageGenerationRun
+    return select(run).options(
+        load_only(
+            run.id,
+            run.stage_id,
+            run.action,
+            run.status,
+            run.phase,
+            run.completed_parts,
+            run.total_parts,
+            run.started_at,
+            run.deadline_at,
+            run.heartbeat_at,
+            run.cancel_requested_at,
+            run.finished_at,
+            run.result_version,
+            run.error_code,
+            run.partial_saved,
+            run.refunded_credits,
+            run.deduction_ledger_id,  # credit_was_deducted property
+            raiseload=True,
+        )
+    )
 
 
 @dataclass
@@ -305,6 +333,7 @@ async def load_checkpoint_content(db: AsyncSession, run_id: UUID) -> str:
         (
             await db.execute(
                 select(StageGenerationChunk)
+                .options(load_only(StageGenerationChunk.content, raiseload=True))
                 .where(StageGenerationChunk.generation_run_id == run_id)
                 .order_by(StageGenerationChunk.ordinal)
             )

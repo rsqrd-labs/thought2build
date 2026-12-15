@@ -3,6 +3,7 @@ import type { Stage } from "../../types/stage"
 interface StageEditActionProps {
   stage: Pick<Stage, "status" | "type">
   isEditing: boolean
+  onEditIntent?: () => void
   onToggleEdit: () => void
   onUnlock: () => void
   disabled?: boolean
@@ -25,6 +26,7 @@ const STAGE_LABELS: Record<Stage["type"], string> = {
 export function StageEditAction({
   stage,
   isEditing,
+  onEditIntent,
   onToggleEdit,
   onUnlock,
   disabled = false,
@@ -59,6 +61,8 @@ export function StageEditAction({
     <button
       type="button"
       className="ws-view-toggle ws-view-toggle-compact"
+      onMouseEnter={isEditing ? undefined : onEditIntent}
+      onFocus={isEditing ? undefined : onEditIntent}
       onClick={onToggleEdit}
       disabled={disabled}
       title={disabled ? disabledReason : undefined}

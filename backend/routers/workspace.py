@@ -39,6 +39,7 @@ from schemas.workspace import (
     WorkspaceCriticToggle,
     WorkspaceResearchToggle,
     WorkspaceResponse,
+    WorkspaceSummaryResponse,
     WorkspaceUpdate,
 )
 from services.coverage_utils import derive_coverage_summaries, derive_coverage_summary
@@ -144,6 +145,19 @@ async def list_workspaces(
         resp.coverage_summary = coverage_map.get(w.id)
         responses.append(resp)
     return responses
+
+
+@router.get("/summaries", response_model=list[WorkspaceSummaryResponse])
+async def list_workspace_summaries(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[WorkspaceSummaryResponse]:
+    workspaces = await workspace_service.list_for_user(user.id, db, summary=True)
+    coverage = await derive_coverage_summaries([w.id for w in workspaces], db)
+    summaries = [WorkspaceSummaryResponse.model_validate(w) for w in workspaces]
+    for summary in summaries:
+        summary.coverage_summary = coverage.get(summary.id)
+    return summaries
 
 
 def _trashed_response(workspace: Workspace) -> TrashedWorkspaceResponse:

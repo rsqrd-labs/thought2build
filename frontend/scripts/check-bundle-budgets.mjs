@@ -18,6 +18,21 @@ const budgets = [
 ]
 
 const failures = []
+// Individual chunk sizes alone cannot detect a lazy dependency moving back
+// onto the initial workspace preview path. Follow only static imports here.
+const manifest = JSON.parse(readFileSync(new URL("../dist/.vite/manifest.json", import.meta.url), "utf8"))
+const visited = new Set()
+function checkPreviewImports(key) {
+  if (visited.has(key)) return
+  visited.add(key)
+  const chunk = manifest[key]
+  if (chunk.name === "codemirror") {
+    failures.push("Workspace preview must not load CodeMirror before editing or generation")
+  }
+  for (const dependency of chunk.imports ?? []) checkPreviewImports(dependency)
+}
+checkPreviewImports("src/pages/Workspace.tsx")
+
 for (const [pattern, limitKb] of budgets) {
   const filename = readdirSync(assetDirectory).find((candidate) => pattern.test(candidate))
   if (!filename) {

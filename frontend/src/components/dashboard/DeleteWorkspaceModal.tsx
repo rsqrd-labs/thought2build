@@ -5,7 +5,7 @@ import type { Workspace } from "../../types/workspace"
 import { ActionAlertPanel } from "../shared/ActionAlert"
 
 interface DeleteWorkspaceModalProps {
-  workspace: Workspace
+  workspace: Pick<Workspace, "name">
   error: string | null
   isDeleting: boolean
   /**

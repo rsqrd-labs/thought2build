@@ -81,7 +81,7 @@ GenerationRunPhase = Literal[
 class GenerationRunResponse(BaseModel):
     id: UUID
     stage_id: UUID
-    action: Literal["generate", "regenerate"]
+    action: Literal["generate", "regenerate", "resume"]
     status: GenerationRunStatus
     phase: GenerationRunPhase
     completed_parts: int = Field(ge=0)
@@ -200,6 +200,16 @@ class ResearchSourceResponse(BaseModel):
     title: str = ""
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StageVersionSummary(BaseModel):
+    id: UUID
+    stage_id: UUID
+    version: int
+    created_by: Literal["user", "ai"]
+    created_at: datetime
+    has_research: bool
+    research_sources: list[ResearchSourceResponse] | None
 
 
 class StageVersionResponse(BaseModel):

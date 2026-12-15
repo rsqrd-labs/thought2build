@@ -19,7 +19,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from config import settings
 from database import get_shared_redis
@@ -156,6 +156,7 @@ from services.pipeline.generation_runs import (
     GenerationStoppedError,
     checkpoint_chunk,
     create_generation_run,
+    generation_status_query,
     load_checkpoint_content,
     load_checkpoint_map,
     load_resume_seed,
@@ -4300,88 +4301,97 @@ class StageManager:
 
         last_completed = -1
         while True:
+            # Snapshot this poll before yielding. A slow SSE reader must never
+            # hold a pooled connection while waiting to receive an event.
+            checkpoint = ""
+            content = ""
+            gate_payload = None
             async with AsyncSessionLocal() as observer_db:
                 run = (
                     await observer_db.execute(
-                        select(StageGenerationRun).where(
+                        generation_status_query().where(
                             StageGenerationRun.id == generation_run_id
                         )
                     )
                 ).scalar_one_or_none()
-                if run is None:
-                    # A deleted run is an invariant violation, but it must still
-                    # terminate the SSE instead of spinning forever.
-                    yield json.dumps(
-                        {
-                            "generation_terminal": {
-                                "generation_id": str(generation_run_id),
-                                "status": "failed",
-                                "error_code": "generation_run_missing",
-                                "partial_saved": False,
-                                "refunded_credits": 0,
-                                "credit_was_deducted": False,
-                            }
-                        }
+                if run is not None and run.status in {"succeeded", "blocked"}:
+                    field = (
+                        Stage.content
+                        if run.status == "succeeded"
+                        else Stage.quality_gate_payload
                     )
-                    return
-
-                if run.status != "running":
-                    if run.status == "succeeded":
-                        completed_stage = (
-                            await observer_db.execute(
-                                select(Stage).where(Stage.id == stage_id)
-                            )
-                        ).scalar_one_or_none()
-                        content = completed_stage.content if completed_stage else ""
-                        yield json.dumps({"stream_reset": True})
-                        if content:
-                            yield content
-                        yield json.dumps({"done": True, "stage_id": str(stage_id)})
-                    else:
-                        if run.status == "blocked":
-                            blocked_stage = (
-                                await observer_db.execute(
-                                    select(Stage).where(Stage.id == stage_id)
-                                )
-                            ).scalar_one_or_none()
-                            gate_payload = (
-                                dict(blocked_stage.quality_gate_payload or {})
-                                if blocked_stage is not None
-                                else {}
-                            )
-                            if gate_payload:
-                                yield json.dumps({"quality_gate_failed": gate_payload})
-                        yield self._terminal_event(run)
-                    return
-
-                if run.completed_parts != last_completed:
+                    stage = (
+                        await observer_db.execute(
+                            select(Stage)
+                            .options(load_only(field, raiseload=True))
+                            .where(Stage.id == stage_id)
+                        )
+                    ).scalar_one_or_none()
+                    if stage is not None:
+                        if run.status == "succeeded":
+                            content = stage.content or ""
+                        else:
+                            gate_payload = stage.quality_gate_payload
+                elif (
+                    run is not None
+                    and run.status == "running"
+                    and run.completed_parts != last_completed
+                ):
                     last_completed = run.completed_parts
                     if last_completed > 0:
                         checkpoint = await load_checkpoint_content(
                             observer_db, generation_run_id
                         )
-                        if checkpoint:
-                            yield json.dumps({"stream_reset": True})
-                            yield checkpoint
 
-                phase = _PhaseTracker()
-                phase.bind_run(run)
-                phase.phase = run.phase
-                phase.completed = run.completed_parts
+            if run is None:
+                # A deleted run is an invariant violation, but it must still
+                # terminate the SSE instead of spinning forever.
                 yield json.dumps(
                     {
-                        "progress": _progress_payload(
-                            stage_type=stage_type,
-                            phase=phase,
-                            elapsed_seconds=max(
-                                0,
-                                int(
-                                    (datetime.now(UTC) - run.started_at).total_seconds()
-                                ),
-                            ),
-                        )
+                        "generation_terminal": {
+                            "generation_id": str(generation_run_id),
+                            "status": "failed",
+                            "error_code": "generation_run_missing",
+                            "partial_saved": False,
+                            "refunded_credits": 0,
+                            "credit_was_deducted": False,
+                        }
                     }
                 )
+                return
+
+            if run.status == "succeeded":
+                yield json.dumps({"stream_reset": True})
+                if content:
+                    yield content
+                yield json.dumps({"done": True, "stage_id": str(stage_id)})
+                return
+            if run.status != "running":
+                if gate_payload:
+                    yield json.dumps({"quality_gate_failed": gate_payload})
+                yield self._terminal_event(run)
+                return
+
+            if checkpoint:
+                yield json.dumps({"stream_reset": True})
+                yield checkpoint
+
+            phase = _PhaseTracker()
+            phase.bind_run(run)
+            phase.phase = run.phase
+            phase.completed = run.completed_parts
+            yield json.dumps(
+                {
+                    "progress": _progress_payload(
+                        stage_type=stage_type,
+                        phase=phase,
+                        elapsed_seconds=max(
+                            0,
+                            int((datetime.now(UTC) - run.started_at).total_seconds()),
+                        ),
+                    )
+                }
+            )
             await asyncio.sleep(_GENERATION_OBSERVER_POLL_SECONDS)
 
     async def execute_queued_generation(self, payload: dict) -> None:
