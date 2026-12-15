@@ -111,8 +111,11 @@ from services.observability import (
     PIPELINE_STREAM_WATCHDOG_TIMEOUTS,
     PIPELINE_VALIDATOR_FAILURES,
     SSE_STREAM_FAILURES,
+    get_structured_logger,
     record_assembled_prompt_tokens,
+    record_attempt_prompt_tokens,
     record_judge_call_skipped,
+    record_pipeline_phase,
     set_background_task_count,
 )
 from services.pipeline import construction_verdict_service
@@ -290,6 +293,8 @@ class _PhaseTracker:
         "completed",
         "total",
         "generation_id",
+        "started_at",
+        "timings_ms",
         "deadline_at",
         "last_progress_at",
     )
@@ -299,8 +304,17 @@ class _PhaseTracker:
         self.completed = 0
         self.total = 0
         self.generation_id: UUID | None = None
+        self.started_at: datetime | None = None
+        self.timings_ms: dict[str, int] = {}
         self.deadline_at: datetime | None = None
         self.last_progress_at: datetime | None = None
+
+    def observe(
+        self, stage_type: str, provider: str, name: str, seconds: float
+    ) -> None:
+        """Keep run-level timings for workers without a Prometheus endpoint."""
+        self.timings_ms[name] = round(max(0.0, seconds) * 1000)
+        record_pipeline_phase(stage_type, provider, name, seconds)
 
     def set(self, phase: str) -> None:
         self.phase = phase
@@ -313,6 +327,7 @@ class _PhaseTracker:
 
     def bind_run(self, run: StageGenerationRun) -> None:
         self.generation_id = run.id
+        self.started_at = run.started_at
         self.deadline_at = run.deadline_at
         self.total = run.total_parts
         self.last_progress_at = run.heartbeat_at
@@ -991,92 +1006,102 @@ async def _watchdog_stream(
     loop = asyncio.get_running_loop()
     started = loop.time()
     iterator = stream.__aiter__()
-    while True:
-        call_remaining = hard_cap - (loop.time() - started)
-        run_remaining = (
-            control.provider_seconds_remaining if control is not None else hard_cap
-        )
-        wave_remaining = (
-            wave_deadline - loop.time() if wave_deadline is not None else call_remaining
-        )
-        remaining = min(call_remaining, run_remaining, wave_remaining)
-        if remaining <= 0:
-            if control is not None and run_remaining <= 0:
-                control.request_deadline()
-                await _bounded_close_stream(iterator)
-                raise GenerationDeadlineExceeded()
-            if wave_deadline is not None and wave_remaining <= 0:
-                kind, bound = "wave_budget", wave_deadline - started
-            else:
-                kind, bound = "hard_cap", hard_cap
-        else:
-            next_event = asyncio.create_task(anext(iterator))
-            stop_event = (
-                asyncio.create_task(control.event.wait())
-                if control is not None
-                else None
+    # The stop signal is shared by every event in this stream. Keep one
+    # waiter alive rather than creating and cancelling one per token.
+    stop_event = (
+        asyncio.create_task(control.event.wait()) if control is not None else None
+    )
+    try:
+        while True:
+            call_remaining = hard_cap - (loop.time() - started)
+            run_remaining = (
+                control.provider_seconds_remaining if control is not None else hard_cap
             )
-            waiters = {next_event}
-            if stop_event is not None:
-                waiters.add(stop_event)
-            try:
-                done, pending = await asyncio.wait(
-                    waiters,
-                    timeout=min(idle_timeout, remaining),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(5):
-                            await asyncio.gather(*pending, return_exceptions=True)
-                if not done:
-                    elapsed = loop.time() - started
-                    if control is not None and control.provider_seconds_remaining <= 0:
-                        control.request_deadline()
-                        raise GenerationDeadlineExceeded()
-                    if wave_deadline is not None and loop.time() >= wave_deadline:
-                        kind, bound = "wave_budget", wave_deadline - started
-                    elif elapsed >= hard_cap:
-                        kind, bound = "hard_cap", hard_cap
-                    else:
-                        kind, bound = "idle", idle_timeout
-                elif stop_event is not None and stop_event in done:
-                    with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(5):
-                            await asyncio.gather(next_event, return_exceptions=True)
-                    control.raise_if_stopped()
+            wave_remaining = (
+                wave_deadline - loop.time()
+                if wave_deadline is not None
+                else call_remaining
+            )
+            remaining = min(call_remaining, run_remaining, wave_remaining)
+            if remaining <= 0:
+                if control is not None and run_remaining <= 0:
+                    control.request_deadline()
+                    await _bounded_close_stream(iterator)
                     raise GenerationDeadlineExceeded()
+                if wave_deadline is not None and wave_remaining <= 0:
+                    kind, bound = "wave_budget", wave_deadline - started
                 else:
-                    if stop_event is not None:
-                        stop_event.cancel()
-                        await asyncio.gather(stop_event, return_exceptions=True)
+                    kind, bound = "hard_cap", hard_cap
+            else:
+                next_event = asyncio.create_task(anext(iterator))
+                waiters = {next_event}
+                if stop_event is not None:
+                    waiters.add(stop_event)
+                try:
                     try:
-                        token = next_event.result()
-                    except StopAsyncIteration:
-                        return
-                    if token:
-                        yield token
-                    continue
-            except GenerationStoppedError:
-                await _bounded_close_stream(iterator)
-                raise
-        PIPELINE_STREAM_WATCHDOG_TIMEOUTS.labels(
-            stage_type=stage_type, provider=provider, kind=kind
-        ).inc()
-        timeout = StreamWatchdogTimeout(kind=kind, timeout_seconds=bound)
-        await _bounded_close_stream(iterator)
-        # The watchdog synthesizes this exception after cancelling the pending
-        # ``anext`` task, so InstrumentedAdapter cannot observe it and update
-        # provider health itself. Record the terminal timeout exactly once here
-        # before surfacing it to the runtime fallback path (#47).
-        from services.llm.provider_status import (  # noqa: PLC0415
-            record_provider_failure,
-        )
+                        done, _ = await asyncio.wait(
+                            waiters,
+                            timeout=min(idle_timeout, remaining),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not next_event.done():
+                            next_event.cancel()
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(5):
+                                    await asyncio.gather(
+                                        next_event, return_exceptions=True
+                                    )
+                    if not done:
+                        elapsed = loop.time() - started
+                        if (
+                            control is not None
+                            and control.provider_seconds_remaining <= 0
+                        ):
+                            control.request_deadline()
+                            raise GenerationDeadlineExceeded()
+                        if wave_deadline is not None and loop.time() >= wave_deadline:
+                            kind, bound = "wave_budget", wave_deadline - started
+                        elif elapsed >= hard_cap:
+                            kind, bound = "hard_cap", hard_cap
+                        else:
+                            kind, bound = "idle", idle_timeout
+                    elif stop_event is not None and stop_event in done:
+                        if next_event.done() and not next_event.cancelled():
+                            # Drain a simultaneous stream failure.
+                            next_event.exception()
+                        control.raise_if_stopped()
+                        raise GenerationDeadlineExceeded()
+                    else:
+                        try:
+                            token = next_event.result()
+                        except StopAsyncIteration:
+                            return
+                        if token:
+                            yield token
+                        continue
+                except GenerationStoppedError:
+                    await _bounded_close_stream(iterator)
+                    raise
+            PIPELINE_STREAM_WATCHDOG_TIMEOUTS.labels(
+                stage_type=stage_type, provider=provider, kind=kind
+            ).inc()
+            timeout = StreamWatchdogTimeout(kind=kind, timeout_seconds=bound)
+            await _bounded_close_stream(iterator)
+            # The watchdog synthesizes this exception after cancelling the pending
+            # ``anext`` task, so InstrumentedAdapter cannot observe it and update
+            # provider health itself. Record the terminal timeout exactly once here
+            # before surfacing it to the runtime fallback path (#47).
+            from services.llm.provider_status import (  # noqa: PLC0415
+                record_provider_failure,
+            )
 
-        record_provider_failure(provider, timeout)
-        raise timeout
+            record_provider_failure(provider, timeout)
+            raise timeout
+    finally:
+        if stop_event is not None:
+            stop_event.cancel()
+            await asyncio.gather(stop_event, return_exceptions=True)
 
 
 async def _stage_db_heartbeat(stage_id: UUID, run_id: UUID | None = None) -> None:
@@ -2754,21 +2779,15 @@ _WHOLE_DOC_VERIFY_MARKER = "Before returning, verify"
 # contradiction, then re-establishes verification the chunk can actually
 # satisfy from inside its own slice.
 _CHUNKED_GENERATION_NOTE = (
-    "This is a multi-part generation: you are producing ONE PART of the final "
-    "document, and the parts are assembled into the full artifact afterwards. "
-    "The document contract above (the full section list and formats) describes "
-    "the assembled result — your response must contain ONLY the sections your "
-    "chunk scope below assigns to you.\n\n"
+    "Write ONE PART of the final document. The full contract governs the "
+    "assembled result. Output only the assigned sections below.\n\n"
 )
 
 _CHUNK_VERIFY_CHECKLIST = (
-    "\nBefore returning, verify (internal — do not include in output):\n"
-    "- Every section named in the chunk scope is present, with its heading "
-    "emitted exactly as written there.\n"
-    "- Each section's body is substantive, complete, and follows the document "
-    "contract's rules for that section.\n"
-    "- Nothing outside the chunk scope's sections is included — no preamble, "
-    "no commentary, no neighboring sections.\n"
+    "\nVerify silently before returning:\n"
+    "- Every section named in the chunk scope is present with its exact heading "
+    "and a substantive, complete body following its contract.\n"
+    "- No preamble, commentary, or unassigned sections.\n"
 )
 
 
@@ -2797,12 +2816,29 @@ def _strip_whole_document_contract(base_user_prompt: str) -> str:
     return base_user_prompt[:idx].rstrip()
 
 
+def _chunk_prompt_prefix(base_user_prompt: str, chunk: ArtifactChunkSpec) -> str:
+    if chunk.whole_document:
+        return base_user_prompt
+    return _strip_whole_document_contract(base_user_prompt)
+
+
 def _chunk_user_prompt(
     base_user_prompt: str,
     *,
     stage_type: str,
     chunk: ArtifactChunkSpec,
     prior_chunks: list[str] | None = None,
+) -> str:
+    return _render_chunk_prompt(
+        _chunk_prompt_prefix(base_user_prompt, chunk), stage_type, chunk, prior_chunks
+    )
+
+
+def _render_chunk_prompt(
+    prefix: str,
+    stage_type: str,
+    chunk: ArtifactChunkSpec,
+    prior_chunks: list[str] | None,
 ) -> str:
     prior_text = ""
     if prior_chunks:
@@ -2823,7 +2859,7 @@ def _chunk_user_prompt(
     # divergence before deterministic validation blocks the partial artifact.
     checklist_text = ""
     if _is_harness_files_chunk(stage_type, chunk) and prior_chunks:
-        tree_paths = harness_file_tree_paths("\n\n".join(prior_chunks))
+        tree_paths = harness_file_tree_paths(prior_artifact)
         # Defense-in-depth: these are the model's own prior File-Tree tokens, but
         # they are still model-generated text spliced into the INSTRUCTION region
         # (it cannot be wrapped as untrusted content without neutering it).
@@ -2840,27 +2876,15 @@ def _chunk_user_prompt(
                 "content for EVERY one — do not omit, defer, stub, or rename any:\n"
                 f"{listed}\n"
             )
-    if chunk.whole_document:
-        # The single-chunk "generate the complete artifact" path: the base
-        # prompt's whole-document contract is exactly right — keep it intact.
-        return (
-            f"{base_user_prompt}\n\n"
-            f"{prior_text}"
-            f"Chunk scope for {stage_type.upper()} [{chunk.key}]:\n"
-            f"{chunk.instruction}\n"
-            f"{_chunk_length_target(stage_type, chunk)}\n"
-            f"{checklist_text}"
-            f"{completion_instruction(stage_type, chunk_key=chunk.key)}"
-        )
     return (
-        f"{_strip_whole_document_contract(base_user_prompt)}\n\n"
+        f"{prefix}\n\n"
         f"{prior_text}"
-        f"{_CHUNKED_GENERATION_NOTE}"
+        f"{'' if chunk.whole_document else _CHUNKED_GENERATION_NOTE}"
         f"Chunk scope for {stage_type.upper()} [{chunk.key}]:\n"
         f"{chunk.instruction}\n"
         f"{_chunk_length_target(stage_type, chunk)}\n"
         f"{checklist_text}"
-        f"{_CHUNK_VERIFY_CHECKLIST}"
+        f"{'' if chunk.whole_document else _CHUNK_VERIFY_CHECKLIST}"
         f"{completion_instruction(stage_type, chunk_key=chunk.key)}"
     )
 
@@ -3225,7 +3249,14 @@ class StageManager:
                             status_code=exc.status_code,
                             error_type="route_unavailable",
                         ) from exc
+                    wait_started = asyncio.get_running_loop().time()
                     async with _PROVIDER_CALL_SEMAPHORE:
+                        record_pipeline_phase(
+                            stage_type,
+                            attempt_route.provider,
+                            "provider_wait",
+                            asyncio.get_running_loop().time() - wait_started,
+                        )
                         control.raise_if_stopped()
                         text = await self._generate_chunk_once(
                             adapter=adapter,
@@ -3517,13 +3548,9 @@ class StageManager:
                 generation_run_id=(str(control.run_id) if control else None),
                 chunk_key=chunk.key,
             )
-        chunk_prompt = _chunk_user_prompt(
-            user_prompt,
-            stage_type=stage_type,
-            chunk=chunk,
-            prior_chunks=prior_chunks,
-        )
-        assert_context_fits(
+        prefix = _chunk_prompt_prefix(user_prompt, chunk)
+        chunk_prompt = _render_chunk_prompt(prefix, stage_type, chunk, prior_chunks)
+        prompt_tokens = assert_context_fits(
             route.provider, route.model, system_prompt, chunk_prompt, max_tokens
         )
         # Live progressive streaming (issue #19 UX): tokens are forwarded to
@@ -3562,7 +3589,11 @@ class StageManager:
         # embeds upstream artifacts (up to 200K chars) — suppressing only the
         # system block there would leave most of the surcharge in place.
         try:
-            with user_prefix_cache_hint(user_prompt if cache_system else None):
+            record_attempt_prompt_tokens(stage_type, route.provider, prompt_tokens)
+            dispatch_started = loop.time()
+            with user_prefix_cache_hint(
+                prefix if cache_system and route.provider == "anthropic" else None
+            ):
                 async for token in _watchdog_stream(
                     adapter.stream(
                         system_prompt,
@@ -3577,6 +3608,13 @@ class StageManager:
                     wave_deadline=wave_deadline,
                     hard_cap_seconds=hard_cap_seconds,
                 ):
+                    if not accumulated:
+                        record_pipeline_phase(
+                            stage_type,
+                            route.provider,
+                            "first_text",
+                            loop.time() - dispatch_started,
+                        )
                     accumulated += token
                     if len(accumulated) > 500_000:
                         raise IncompleteArtifactError(
@@ -3689,15 +3727,8 @@ class StageManager:
         is persisted on the StageVersion (Phase 4). On a skip we return the shared
         ``_EMPTY`` sentinel — no block, no sources.
 
-        fetch_context commits its own credit charge, so it is handed a **dedicated
-        DB session** rather than the preflight's ``db``: committing on ``db`` would
-        release the ``FOR UPDATE`` lock the preflight holds on the stage row before
-        its status flips to ``in_progress``, opening a double-generation race. A
-        dedicated session keeps the brave charge atomic and independent while the
-        main transaction (and its stage lock) stays intact. ``workspace`` is read
-        only for already-loaded scalar attributes, so it is safe across the session
-        boundary; the cache invalidation in ``deduct`` keeps the subsequent
-        generation deduct on the main session consistent.
+        Research owns a dedicated session. Its balance check and debit are
+        separate transactions, independent of generation and prompt persistence.
         """
         if free:
             return _EMPTY_RESEARCH
@@ -4398,6 +4429,8 @@ class StageManager:
         """Worker entrypoint for one idempotent durable generation run."""
         from database import AsyncSessionLocal  # noqa: PLC0415
 
+        picked_up_at = datetime.now(UTC)
+        loop = asyncio.get_running_loop()
         run_id = UUID(str(payload["generation_run_id"]))
         async with AsyncSessionLocal() as db:
             run = (
@@ -4510,59 +4543,82 @@ class StageManager:
         resume_content.update(checkpoint_seed)
 
         async def _prepare_prompt() -> tuple[ResearchContext, str, str, str, str]:
-            async with AsyncSessionLocal() as prep_db:
-                stage = await self._load_stage(stage_id, prep_db)
-                if not input_snapshot:
-                    raise ValueError(
-                        "This legacy run has no frozen inputs; regenerate it."
+            # Never hold a pool slot across research, compression or remote
+            # prompt loading. Only the stage kind is needed from the live row.
+            async with AsyncSessionLocal() as read_db:
+                stage = (
+                    await read_db.execute(
+                        select(Stage)
+                        .options(load_only(Stage.type, raiseload=True))
+                        .where(Stage.id == stage_id)
                     )
-                workspace = restore_workspace(input_snapshot)
-                # The generation charge already committed before enqueue. Brave's
-                # own billing path performs the authoritative balance check; this
-                # lightweight reference avoids retaining a user ORM object across
-                # its dedicated research session.
-                research_user = SimpleNamespace(
-                    id=user_id,
-                    credit_balance=None,
+                ).scalar_one_or_none()
+                if stage is None:
+                    raise ValueError("Generation stage no longer exists.")
+                stage_type = stage.type
+            if phase.started_at is not None:
+                phase.observe(
+                    stage_type,
+                    route.provider,
+                    "pickup_age",
+                    (picked_up_at - phase.started_at).total_seconds(),
                 )
-                if input_snapshot and original_identity != cache_identity(
-                    workspace, stage.type
-                ):
-                    raise ValueError(
-                        "Generation release changed; regenerate "
-                        "with the current release."
-                    )
-                if prepared_prompt:
-                    return (
-                        ResearchContext(
-                            block=prepared_prompt["research"]["block"],
-                            sources=tuple(
-                                ResearchSource(**item)
-                                for item in prepared_prompt["research"]["sources"]
-                            ),
+            if not input_snapshot:
+                raise ValueError("This legacy run has no frozen inputs; regenerate it.")
+            workspace = restore_workspace(input_snapshot)
+            # The generation charge already committed before enqueue. Brave's
+            # own billing path performs the authoritative balance check; this
+            # lightweight reference avoids retaining a user ORM object across
+            # its dedicated research session.
+            research_user = SimpleNamespace(
+                id=user_id,
+                credit_balance=None,
+            )
+            if original_identity != cache_identity(workspace, stage_type):
+                raise ValueError(
+                    "Generation release changed; regenerate "
+                    "with the current release."
+                )
+            if prepared_prompt:
+                return (
+                    ResearchContext(
+                        block=prepared_prompt["research"]["block"],
+                        sources=tuple(
+                            ResearchSource(**item)
+                            for item in prepared_prompt["research"]["sources"]
                         ),
-                        prepared_prompt["system"],
-                        prepared_prompt["user"],
-                        prepared_prompt["compression_rung"],
-                        stage.type,
-                    )
-                research = await self._fetch_research_context(
-                    workspace,
-                    stage.type,
-                    research_user,
-                    redis,
-                    credit_cost=0,
-                    free=bool(payload.get("free", False)),
+                    ),
+                    prepared_prompt["system"],
+                    prepared_prompt["user"],
+                    prepared_prompt["compression_rung"],
+                    stage_type,
                 )
-                system_prompt, user_prompt, compression_rung = await build_prompt(
-                    stage.type,
-                    workspace,
-                    prep_db,
-                    redis,
-                    provider=route.provider,
-                    model=route.model,
-                    research_context=research.block,
-                )
+            research_started = loop.time()
+            research = await self._fetch_research_context(
+                workspace,
+                stage_type,
+                research_user,
+                redis,
+                credit_cost=0,
+                free=bool(payload.get("free", False)),
+            )
+            phase.observe(
+                stage_type, route.provider, "research", loop.time() - research_started
+            )
+            build_started = loop.time()
+            system_prompt, user_prompt, compression_rung = await build_prompt(
+                stage_type,
+                workspace,
+                None,
+                redis,
+                provider=route.provider,
+                model=route.model,
+                research_context=research.block,
+            )
+            phase.observe(
+                stage_type, route.provider, "prompt_build", loop.time() - build_started
+            )
+            async with AsyncSessionLocal() as prep_db:
                 prompt_run = await lock_running_run(prep_db, run_id)
                 prompt_run.prepared_prompt = {
                     "system": system_prompt,
@@ -4578,9 +4634,10 @@ class StageManager:
                     system_prompt,
                     user_prompt,
                     compression_rung,
-                    stage.type,
+                    stage_type,
                 )
 
+        preflight_started = loop.time()
         preflight_heartbeat = asyncio.create_task(_stage_db_heartbeat(stage_id, run_id))
         preflight_task = asyncio.create_task(
             _prepare_prompt(), name=f"stage-worker-preflight:{run_id}"
@@ -4601,6 +4658,9 @@ class StageManager:
                 raise GenerationDeadlineExceeded()
             research, system_prompt, user_prompt, compression_rung, stage_type = (
                 await preflight_task
+            )
+            phase.observe(
+                stage_type, route.provider, "preflight", loop.time() - preflight_started
             )
             control.raise_if_stopped()
             record_assembled_prompt_tokens(
@@ -4845,7 +4905,14 @@ class StageManager:
         # read an ORM attribute through a possibly-aborted transaction.
         stage_type = stage.type
         workspace_id = workspace.id
-        stage_started = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        # Convert the durable clock once, then time the remaining work monotonically.
+        stage_started = loop.time()
+        if phase.started_at is not None:
+            stage_started -= max(
+                0.0, (datetime.now(UTC) - phase.started_at).total_seconds()
+            )
+        stage_finished: float | None = None
         stage_metric_outcome = "error"
         unhandled_error: Exception | None = None
         worker_interrupted = False
@@ -4879,7 +4946,9 @@ class StageManager:
                 mode=mode,
                 prompt_version=stage_prompt_version(stage.type, mode),
                 system_prompt=system_prompt,
-                base_user_prompt=user_prompt,
+                base_user_prompt=_chunk_prompt_prefix(
+                    user_prompt, _chunk_specs_for_stage(stage_type, mode)[0]
+                ),
                 retention=settings.openai_prompt_cache_retention,
             )
             stage_cost_context = LLMCostContext(
@@ -5075,6 +5144,7 @@ class StageManager:
 
             # Streaming is done; the deterministic gates (security validation,
             # technology safety, section presence) run next (issue #21 Phase 2c).
+            validation_started = loop.time()
             phase.set(PIPELINE_PHASE_QUALITY_GATE)
             await set_run_phase(db, generation_run_id, "validating", commit=True)
 
@@ -5139,6 +5209,13 @@ class StageManager:
                 return
 
             # Every gate cleared; persist the version, cache, and schedule evals.
+            phase.observe(
+                stage_type,
+                route.provider,
+                "validation",
+                loop.time() - validation_started,
+            )
+            persistence_started = loop.time()
             phase.set(PIPELINE_PHASE_PERSISTING)
             async with asyncio.timeout(max(0.001, control.remaining_seconds)):
                 await set_run_phase(db, generation_run_id, "saving", commit=True)
@@ -5198,6 +5275,13 @@ class StageManager:
             async with asyncio.timeout(max(0.001, control.remaining_seconds)):
                 await db.commit()
             _cleanup_done = True
+            stage_finished = loop.time()
+            phase.observe(
+                stage_type,
+                route.provider,
+                "persistence",
+                stage_finished - persistence_started,
+            )
             # Success is now durable. Repaint from the exact persisted bytes and
             # emit `done` before any advisory/telemetry work so a cache, eval, or
             # observability outage can never turn a saved draft into a frozen UI.
@@ -5227,8 +5311,6 @@ class StageManager:
                     workspace_id=workspace.id,
                     tasks_version=stage.current_version,
                 )
-            stage_metric_outcome = "succeeded"
-
             eval_context = ""
             harness_content_for_eval: str | None = None
             if stage.type != "spec":
@@ -5240,6 +5322,8 @@ class StageManager:
                             stage.type,
                         )
                     )
+                    # Release the read transaction before cache and eval I/O.
+                    await db.commit()
                 except Exception:
                     logger.warning(
                         "stage.eval_context_load_failed",
@@ -5393,11 +5477,25 @@ class StageManager:
                         },
                     )
 
-            PIPELINE_STAGE_END_TO_END_DURATION.labels(
-                stage_type=stage_type,
-                provider=route.provider,
-                outcome=stage_metric_outcome,
-            ).observe(asyncio.get_running_loop().time() - stage_started)
+            outcome = (
+                "succeeded" if stage_finished is not None else stage_metric_outcome
+            )
+            elapsed = (
+                stage_finished if stage_finished is not None else loop.time()
+            ) - stage_started
+            with contextlib.suppress(Exception):
+                PIPELINE_STAGE_END_TO_END_DURATION.labels(
+                    stage_type=stage_type, provider=route.provider, outcome=outcome
+                ).observe(elapsed)
+                get_structured_logger(__name__).info(
+                    "stage.generation_timing",
+                    generation_run_id=str(generation_run_id),
+                    stage_type=stage_type,
+                    provider=route.provider,
+                    outcome=outcome,
+                    elapsed_ms=round(elapsed * 1000),
+                    phases_ms=phase.timings_ms,
+                )
 
     async def refine(
         self,

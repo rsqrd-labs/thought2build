@@ -599,3 +599,27 @@ async def test_event_loop_lag_sampler_survives_observe_errors(monkeypatch) -> No
     with pytest.raises(asyncio.CancelledError):
         await task
     assert calls >= 2, "sampler must keep sampling after an observe() failure"
+
+
+@pytest.mark.parametrize(
+    ("retry", "repair", "kind"), [(0, 0, "initial"), (1, 0, "retry"), (1, 1, "repair")]
+)
+def test_stage_attempt_spend_and_unpriced_usage(retry, repair, kind):
+    labels = ("spec", "anthropic", kind)
+    spend = observability.PIPELINE_ATTEMPT_COST_USD.labels(*labels)
+    missing = observability.PIPELINE_UNPRICED_ATTEMPTS.labels(*labels)
+    before = spend._value.get(), missing._value.get()
+    metadata = dict(
+        stage_type="spec",
+        provider="anthropic",
+        product_surface="stage_generation",
+        retry_count=retry,
+        repair_count=repair,
+        estimated_cost_usd=0.25,
+    )
+    observability.record_llm_cost_event(metadata)
+    observability.record_llm_cost_event({**metadata, "estimated_cost_usd": None})
+    observability.record_llm_cost_event({**metadata, "cache_hit": True})
+    observability.record_llm_cost_event({**metadata, "product_surface": "eval"})
+    assert spend._value.get() == pytest.approx(before[0] + 0.25)
+    assert missing._value.get() == before[1] + 1

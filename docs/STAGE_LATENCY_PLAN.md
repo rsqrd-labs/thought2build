@@ -25,6 +25,32 @@
 - `llm_cost_events` metadata now includes populated `retry_count` and `repair_count`.
 - Prometheus includes `thought2build_pipeline_stage_end_to_end_duration_seconds{stage_type,provider,outcome}` for end-to-end stage wall time.
 
+## Measuring queued generation
+
+Use the worker's structured logs on deployments where only the API exposes
+Prometheus. Join `stage.generation_timing` to `llm.cost_recorded` by
+`generation_run_id`. Group by `provider_request_id` to identify individual
+attempts and by `chunk` to find repeated calls. A provider can change on
+retry. Compare like stages, models and input sizes. Track successful drafts,
+blocked drafts and timeouts alongside spend.
+
+| Worker metric (prefix `thought2build_pipeline_`) | Interpretation |
+| --- | --- |
+| `stage_end_to_end_duration_seconds` | Successful runs span durable run creation through the version commit, excluding subsequent eval and cache work. Older samples measured only the worker pipeline and included follow-up work. |
+| `phase_duration_seconds` | `pickup_age` includes prior attempts after a worker restart. `preflight` includes research and prompt building when needed. `validation` and `persistence` measure completed phases. `provider_wait` measures local concurrency contention per attempt. `first_text` excludes empty keepalives. |
+| `attempt_prompt_tokens` | Estimated system and user input per dispatch, including prior chunks and retries. Provider usage remains the billing reference. |
+| `attempt_cost_usd_total` | Estimated generation spend split into initial calls, retries and repairs. Repair takes precedence when both counters are positive. |
+| `unpriced_attempts_total` | Recorded attempts with no price estimate. Treat reported spend as incomplete when this increases. |
+
+The run summary covers jobs that enter generation. Phase times overlap, so
+use elapsed time for latency percentiles. Compare cached input and cache
+writes before inferring savings from the Anthropic prefix split. Parallel
+requests can reach the provider before the cache is warm.
+
+Deploy API and workers from the same generation bundle. The worker checks
+the frozen input identity before reusing a prepared prompt. Drain active
+jobs before switching releases to avoid a bundle mismatch.
+
 ## Development Rollout
 
 - No canary deployment: the app is in development.

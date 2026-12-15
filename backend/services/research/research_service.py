@@ -187,13 +187,9 @@ async def fetch_context(
     miss; the caller threads ``.block`` into the prompt (``""`` ⇒ byte-identical)
     and persists ``.block``/``.sources`` on the StageVersion when non-empty.
 
-    NOTE (Phase 3 author): on the success path this commits the credit deduction
-    on the supplied ``db`` session (durable the moment research is delivered,
-    matching the storyboard precedent), and rolls back on a charge race. Because
-    that commit/rollback also flushes/discards any *other* pending writes on the
-    same session, the ``generate()`` preflight must call ``fetch_context`` BEFORE
-    it has unrelated uncommitted DB state on this session — or hand it a dedicated
-    session. Do not call this mid-transaction.
+    Supply a dedicated session. The balance check commits credit expirations
+    before network I/O. A successful fetch is charged in a new transaction
+    that locks and rechecks the balance. A lost race rolls back the debit.
     """
     # --- Gates (no I/O) -----------------------------------------------------
     if not settings.brave_search_enabled:
@@ -251,7 +247,10 @@ async def fetch_context(
     charge = settings.billing_credits_brave_research
     try:
         balance = await credit_service.get_balance(db, user_id)
+        # Release the user row lock and connection before Redis and Brave.
+        await db.commit()
     except Exception:
+        await db.rollback()
         logger.warning(
             "brave_research.balance_check_failed", extra={"query_hash": query_hash}
         )

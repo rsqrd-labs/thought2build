@@ -294,7 +294,13 @@ class InstrumentedAdapter(BaseLLMAdapter):
                 first_event_latency_ms=first_event_latency_ms,
             )
             record_llm_cost_event(cost_metadata)
-            logger.info("llm.cost_recorded", **cost_metadata)
+            logger.info(
+                "llm.cost_recorded",
+                generation_run_id=self._generation_run_id,
+                chunk=self._chunk_key,
+                provider_request_id=self._provider_request_id,
+                **cost_metadata,
+            )
             # Create the Langfuse generation first so its id can be persisted on
             # the cost-ledger row — the stage manager later sets quality_outcome
             # on that row by the same generation_id.  Langfuse failures must not
