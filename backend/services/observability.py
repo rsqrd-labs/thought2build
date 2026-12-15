@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 import sentry_sdk
@@ -234,6 +235,29 @@ PIPELINE_STAGE_END_TO_END_DURATION = Histogram(
     buckets=(15, 30, 60, 120, 180, 300, 450, 600, 900, float("inf")),
 )
 
+PIPELINE_PHASE_DURATION = Histogram(
+    "thought2build_pipeline_phase_duration_seconds",
+    "Elapsed generation time by phase. Provider wait and first text are per attempt.",
+    ["stage_type", "provider", "phase"],
+    buckets=(0.005, 0.025, 0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600),
+)
+PIPELINE_ATTEMPT_PROMPT_TOKENS = Histogram(
+    "thought2build_pipeline_attempt_prompt_tokens",
+    "Estimated input tokens at dispatch, including chunk instructions and prior output",
+    ["stage_type", "provider"],
+    buckets=(1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, 256000),
+)
+PIPELINE_ATTEMPT_COST_USD = Counter(
+    "thought2build_pipeline_attempt_cost_usd_total",
+    "Estimated stage generation spend by attempt kind, excluding unpriced usage",
+    ["stage_type", "provider", "attempt"],
+)
+PIPELINE_UNPRICED_ATTEMPTS = Counter(
+    "thought2build_pipeline_unpriced_attempts_total",
+    "Stage generation attempts without a cost estimate",
+    ["stage_type", "provider", "attempt"],
+)
+
 PIPELINE_TECH_SAFETY_FAILURES = Counter(
     "thought2build_pipeline_technology_safety_failures_total",
     "Stage artifacts blocked by the deterministic technology safety gate",
@@ -349,6 +373,37 @@ def _provider_label(provider: str) -> str:
 def _stage_type_label(stage_type: str) -> str:
     value = str(stage_type or "unknown")
     return value if value in _STAGE_TYPE_LABELS else "unknown"
+
+
+_GENERATION_PHASES = frozenset(
+    {
+        "pickup_age",
+        "preflight",
+        "research",
+        "prompt_build",
+        "provider_wait",
+        "first_text",
+        "validation",
+        "persistence",
+    }
+)
+
+
+def record_pipeline_phase(
+    stage_type: str, provider: str, phase: str, seconds: float
+) -> None:
+    if phase in _GENERATION_PHASES:
+        with suppress(Exception):
+            PIPELINE_PHASE_DURATION.labels(
+                _stage_type_label(stage_type), _provider_label(provider), phase
+            ).observe(max(0.0, seconds))
+
+
+def record_attempt_prompt_tokens(stage_type: str, provider: str, tokens: int) -> None:
+    with suppress(Exception):
+        PIPELINE_ATTEMPT_PROMPT_TOKENS.labels(
+            _stage_type_label(stage_type), _provider_label(provider)
+        ).observe(tokens)
 
 
 def record_problem_statement_tokens(provider: str, tokens: int | None) -> None:
@@ -1603,6 +1658,24 @@ def record_llm_cost_event(metadata: dict[str, Any]) -> None:
         LLM_PROVIDER_PROMPT_CACHE_REQUESTS.labels(*labels, cache_outcome).inc()
     if bool(metadata.get("cross_provider_fallback")):
         LLM_CROSS_PROVIDER_FALLBACK_COUNT.labels(*labels).inc()
+    if metadata.get("product_surface") == "stage_generation" and not metadata.get(
+        "cache_hit"
+    ):
+        attempt = "initial"
+        if metadata.get("repair_count"):
+            attempt = "repair"
+        elif metadata.get("retry_count"):
+            attempt = "retry"
+        attempt_labels = (
+            _stage_type_label(stage_type),
+            _provider_label(provider),
+            attempt,
+        )
+        cost = _as_float(metadata.get("estimated_cost_usd"))
+        if cost is None:
+            PIPELINE_UNPRICED_ATTEMPTS.labels(*attempt_labels).inc()
+        else:
+            _inc_counter(PIPELINE_ATTEMPT_COST_USD.labels(*attempt_labels), cost)
 
 
 def record_llm_provider_failure(provider: str, error_type: str) -> None:

@@ -203,6 +203,12 @@ async def test_success_injects_block_and_charges_once(
     redis = FakeRedis()
     db = FakeDB()
 
+    async def fetch_after_unlock(*args, **kwargs):
+        assert db.commits == 1
+        stub_credit.assert_not_awaited()
+        return _result()
+
+    fetch.side_effect = fetch_after_unlock
     out = await research_service.fetch_context(
         _workspace(), "spec", db, redis, _USER_ID
     )
@@ -219,7 +225,7 @@ async def test_success_injects_block_and_charges_once(
     assert args[1] == _USER_ID
     assert args[2] == 1  # billing_credits_brave_research
     assert kwargs["reason"] == f"brave_research:{_WS_ID}:spec"
-    assert db.commits == 1
+    assert db.commits == 2  # balance check, then debit
     assert db.rollbacks == 0
 
 
@@ -414,7 +420,7 @@ async def test_charge_lost_race_fails_open_and_rolls_back(monkeypatch, enabled):
 
     assert out is research_service._EMPTY
     assert db.rollbacks == 1
-    assert db.commits == 0
+    assert db.commits == 1  # only the pre-check committed
 
 
 # ---------------------------------------------------------------------------
@@ -596,3 +602,18 @@ def test_query_hash_does_not_leak_raw_text():
     assert "medical" not in h
     assert "private" not in h
     assert len(h) == 16
+
+
+async def test_failed_balance_commit_skips_paid_fetch(
+    monkeypatch, enabled, stub_credit
+):
+    db = FakeDB()
+    monkeypatch.setattr(db, "commit", AsyncMock(side_effect=RuntimeError("failed")))
+    fetch = _stub_fetch(monkeypatch, _result())
+    result = await research_service.fetch_context(
+        _workspace(), "spec", db, FakeRedis(), _USER_ID
+    )
+    assert result.is_empty
+    assert db.rollbacks == 1
+    fetch.assert_not_awaited()
+    stub_credit.assert_not_awaited()

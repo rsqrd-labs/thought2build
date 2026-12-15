@@ -181,7 +181,7 @@ def _section_aware_injection(
 async def build_prompt(
     stage_type: str,
     workspace: Workspace,
-    db: AsyncSession,
+    db: AsyncSession | None,
     redis_client: Redis | None = None,
     *,
     provider: str | None = None,
@@ -237,14 +237,9 @@ async def build_prompt(
         )
 
     if dep_keys:
-        redis = redis_client or get_shared_redis()  # H-1 — T-177
         for dep_type in dep_keys:
-            # The worker loads Workspace.stages in the same authoritative DB
-            # session immediately before prompt assembly. Prefer that snapshot:
-            # it removes Redis from the paid post-charge preflight and guarantees
-            # PLAN never observes a stale finalised SPEC after cache invalidation
-            # failed. Lightweight test/caller stubs without ``stages`` retain the
-            # versioned, fail-open fallback below.
+            # Workers pass a frozen snapshot with no session. Other callers
+            # can still use a database-backed fallback for unloaded stages.
             dep_stage = next(
                 (
                     item
@@ -253,11 +248,14 @@ async def build_prompt(
                 ),
                 None,
             )
-            content = (
-                (getattr(dep_stage, "content", None) or "")
-                if dep_stage is not None
-                else await _fetch_stage_content(dep_type, workspace.id, db, redis)
-            )
+            if dep_stage is not None:
+                content = getattr(dep_stage, "content", None) or ""
+            elif db is None:
+                # Queued runs must never mix a snapshot with newer live inputs.
+                raise ValueError(f"Missing frozen dependency: {dep_type}")
+            else:
+                redis = redis_client or get_shared_redis()
+                content = await _fetch_stage_content(dep_type, workspace.id, db, redis)
             if len(content) > _MAX_UPSTREAM_CHARS:
                 logger.warning(
                     "upstream_content_section_aware_injection",
