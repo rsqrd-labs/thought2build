@@ -6,6 +6,6 @@ uv run --no-sync alembic upgrade head
 # idempotent and exits 0 on a fully-seeded DB.
 uv run --no-sync python -m scripts.seed_templates
 # F4 (scalability audit): worker count + bind come from gunicorn.conf.py
-# (WEB_CONCURRENCY-driven, default 2) so there is one source of truth across
+# (WEB_CONCURRENCY-driven, default 1 on Railway and 2 elsewhere) so there is one source of truth across
 # entrypoint.sh / Procfile / railway.json.
 exec uv run --no-sync gunicorn main:app -c gunicorn.conf.py

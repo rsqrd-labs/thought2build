@@ -2299,8 +2299,9 @@ fleet will hit `FATAL: too many connections`:
 
 ### F4 — scaling API workers
 
-`gunicorn.conf.py` reads `WEB_CONCURRENCY` (default **2** — the prior hardcoded
-value, so no footprint change on upgrade). Raise toward `~2*cores+1` **only after
+`gunicorn.conf.py` uses **one** API worker on Railway and **two** elsewhere.
+An explicit `WEB_CONCURRENCY` overrides either default. A single worker can
+briefly interrupt service on restart. Raise toward `~2*cores+1` **only after
 the pooler (F3) is in front** — otherwise more workers × the per-process pool
 crowds `max_connections`. There is deliberately **no** `max_requests` worker
 recycling: a recycle would sever in-flight multi-minute SSE generation streams.
