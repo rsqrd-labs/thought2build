@@ -1,7 +1,8 @@
 """Durable background worker (Phase 21 — T-269; F5 live-queue split).
 
 Thought2Build's background-job processes that run work *outside* FastAPI. Since the
-F5 scalability remediation there are **two lanes**, each a separate process:
+F5 scalability remediation there are **two lanes**, separate processes by default.
+For low traffic, ``python -m combined_worker`` runs both in one process:
 
   - ``arq worker.WorkerSettings``      — the BULK lane (arq's default queue):
     high-volume, latency-tolerant GitHub bulk I/O, LLM eval batches, and durable
@@ -483,7 +484,7 @@ async def retention_tier3_purge(ctx: dict[str, Any]) -> None:
         logger.exception("retention.tier3_purge_failed")
 
 
-async def _on_startup(ctx: dict[str, Any]) -> None:
+def _initialize_process() -> None:
     """Initialise worker-process services: logging, Sentry, the shared Redis client.
 
     ``configure_logging()`` is run here (T-284) because the worker is a separate
@@ -509,6 +510,14 @@ async def _on_startup(ctx: dict[str, Any]) -> None:
     # scales to N replicas (F5), so an unbounded per-process pool here would
     # multiply Redis connections the same way the API path did before F8.
     _initialize_redis(build_redis_client())
+
+
+async def _on_startup(ctx: dict[str, Any]) -> None:
+    _initialize_process()
+    await _start_lane(ctx)
+
+
+async def _start_lane(ctx: dict[str, Any]) -> None:
     queue = getattr(ctx.get("redis"), "default_queue_name", "unknown")
     if queue == BULK_QUEUE_NAME:
         lane_max_jobs = _MAX_JOBS

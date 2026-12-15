@@ -1,0 +1,10 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "deploy": {
+    "preDeployCommand": "sh entrypoint.sh --prepare-only",
+    "startCommand": "sh entrypoint.sh --serve-only",
+    "healthcheckPath": "/health",
+    "healthcheckTimeout": 30,
+    "sleepApplication": true
+  }
+}

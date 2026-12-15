@@ -113,7 +113,12 @@ def test_set_background_task_count_sets_gauge() -> None:
 # F4 — gunicorn worker count from WEB_CONCURRENCY
 # ---------------------------------------------------------------------------
 def _load_gunicorn_conf(monkeypatch, **env) -> dict:
-    for key in ("WEB_CONCURRENCY", "WEB_GRACEFUL_TIMEOUT", "PORT"):
+    for key in (
+        "WEB_CONCURRENCY",
+        "WEB_GRACEFUL_TIMEOUT",
+        "PORT",
+        "RAILWAY_SERVICE_ID",
+    ):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -126,6 +131,14 @@ def test_gunicorn_default_workers_is_two(monkeypatch) -> None:
     ns = _load_gunicorn_conf(monkeypatch)
     assert ns["workers"] == 2
     assert ns["worker_class"] == "uvicorn.workers.UvicornWorker"
+
+
+def test_railway_runs_one_api_worker_unless_overridden(monkeypatch) -> None:
+    railway = {"RAILWAY_SERVICE_ID": "api"}
+    assert _load_gunicorn_conf(monkeypatch, **railway)["workers"] == 1
+    assert (
+        _load_gunicorn_conf(monkeypatch, **railway, WEB_CONCURRENCY="3")["workers"] == 3
+    )
 
 
 def test_gunicorn_web_concurrency_override(monkeypatch) -> None:

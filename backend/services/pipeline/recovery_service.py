@@ -196,20 +196,37 @@ async def recover_stuck_stages(db: AsyncSession) -> int:
     return recovered
 
 
-async def run_recovery_loop() -> None:
-    """Background task: polls every 10 seconds and recovers stuck stages.
+_RECOVERY_WORKER_KEY = "worker:heartbeat:recovery"
+_RECOVERY_WORKER_TTL = 3 * _POLL_INTERVAL_SECONDS
+# Leave more than Railway's 5-10 minute inactivity window between API checks.
+# An API kept awake by traffic can still take over after a worker outage.
+_DELEGATED_CHECK_SECONDS = 11 * 60
 
-    Uses a Redis NX lock so only one gunicorn worker runs recovery per cycle.
-    Workers that don't acquire the lock skip the cycle silently.
+
+async def run_recovery_loop(*, worker: bool = False) -> None:
+    """Settle stuck stages under the existing shared Redis lock.
+
+    The combined worker always participates. The sleeping API checks for a
+    live recovery worker first, falling back to local polling when absent.
+    The default API and standalone worker deployment is unchanged.
     """
     from database import AsyncSessionLocal
 
-    # Use the shared connection pool — never create a per-loop client.
-    # H-1 — T-177.
     redis = get_shared_redis()
+    delay = (
+        0 if worker or settings.delegate_generation_recovery else _POLL_INTERVAL_SECONDS
+    )
     while True:
-        await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+        await asyncio.sleep(delay)
+        delay = _POLL_INTERVAL_SECONDS
         try:
+            if worker:
+                await redis.set(_RECOVERY_WORKER_KEY, "1", ex=_RECOVERY_WORKER_TTL)
+            elif settings.delegate_generation_recovery and await redis.exists(
+                _RECOVERY_WORKER_KEY
+            ):
+                delay = _DELEGATED_CHECK_SECONDS
+                continue
             acquired = await redis.set(
                 _RECOVERY_LOCK_KEY, "1", nx=True, ex=_RECOVERY_LOCK_TTL
             )

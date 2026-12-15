@@ -242,6 +242,9 @@ class Settings(BaseSettings):
     # Development/test remain usable without running arq; the runtime helper
     # enforces this flag only outside those local environments.
     generation_worker_readiness_required: bool = True
+    # The opt-in sleeping API defers polling only while a combined worker
+    # advertises recovery. Split deployments keep the normal API watchdog.
+    delegate_generation_recovery: bool = False
     # Strict mode: additionally require the worker's deploy revision to equal the
     # API's. Off by default — the API and worker are independently deployed
     # Railway services, so a mismatch is the normal state for the minute between

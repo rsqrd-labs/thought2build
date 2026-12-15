@@ -70,26 +70,56 @@ usage — it's not an extra fee on top. Everything above $5 is billed on
 per GB-month), *not* CPU — an idle async app burns almost no CPU between
 requests, so CPU is a small slice of the bill.
 
-For this launch (backend + `worker` + `worker-fast` + Postgres + Redis, no real
-traffic yet), durable generation runs on the existing bulk worker and adds no
-separate service. Apply the three low-risk levers this runbook bakes in:
+The API defaults to one Gunicorn worker on Railway. An explicit
+`WEB_CONCURRENCY` wins. Provider SDKs load on first use, so the first request
+to each provider can take longer. Imported libraries stay in memory until
+the process restarts.
 
-| Lever | Where it's applied | Saves |
-|---|---|---|
-| `WEB_CONCURRENCY=1` on `backend` | Phase 1, step 3 | ~$3–4/mo |
-| Postgres volume provisioned at 1 GB (not padded) | Phase 1, step 7 | ~$0.60/mo + headroom later |
-| Postgres memory config trimmed for a tiny DB | Phase 1, step 7 | ~$1–2/mo |
+### Optional low-traffic deployment
 
-All three are **reversible with zero reliability cost at pre-launch scale** —
-that's why they're the default here. Two bigger levers (merging `worker` and
-`worker-fast`; lazy-loading heavy libs in the workers) are deliberately **not**
-taken: the first reverts the worker-lane isolation that protects paid credit
-grants, and the second
-is a code change worth doing only after real memory numbers justify it.
+The standard setup in Phase 1 keeps separate worker processes. For an idle
+app, use one API, one combined worker, Postgres and Redis. Keep both data
+services and the combined worker awake. Check service memory and CPU in
+Railway Usage before the switch and after a full day with similar traffic.
 
-**These are modeled estimates, not a quote.** Railway shows real per-service
-memory within a day of running — watch it (Phase 12) and let the actual graph,
-not this table, drive any further tuning.
+1. Record existing config paths and start commands. Confirm the API has one
+   replica and `WEB_CONCURRENCY` is unset or `1`. Keep the existing API
+   running during the worker switch. Drain active generation and billing
+   jobs first.
+2. Point the bulk worker at `/backend/railway.worker-combined.json` using
+   the existing backend image and credentials for both queues. Check for
+   both `worker.started` log entries and a refreshing
+   `worker:heartbeat:recovery` key in Redis. The two ARQ consumers retain
+   independent queue names, concurrency limits, retries and health keys.
+   They share a process, event loop and database pool. A crash or CPU stall
+   can affect both queues.
+3. Confirm both queues drain and run a test-mode billing event and a
+   generation smoke test. Only then stop the standalone fast worker and
+   prevent automatic deployments from starting it again. Verify the fast
+   queue still drains with the combined worker alone.
+4. To allow the API to sleep, point it at `/backend/railway.api-idle.json`
+   and redeploy. Migrations and template seeding run in the pre-deploy
+   step. Waking starts Gunicorn directly. The worker runs the same locked
+   recovery loop even when all job slots are busy. At startup the API
+   checks the recovery heartbeat and takes over if it is absent. While
+   delegated, an awake API rechecks every 11 minutes. A worker outage can
+   delay recovery and refunds until a recheck, API wake or worker restart.
+   Keep alerts on worker outages and queue depth.
+5. Leave the API idle for at least 10 minutes and verify it sleeps in
+   Railway. Repeated health probes, database traffic or telemetry may keep
+   it awake. Check cold-start latency, sign-in, generation and incoming
+   webhooks after waking. See [Railway Serverless](https://docs.railway.com/deployments/serverless).
+
+To roll back, restore `/backend/railway.json` first so the API resumes local
+recovery polling. Restore `/backend/railway.worker-fast.json` and verify it
+is draining before returning the bulk worker to `/backend/railway.worker.json`.
+Use separate processes again when latency or fault isolation matters.
+No schema or queue migration is required.
+
+This still uses four Railway services. The [Free plan](https://docs.railway.com/pricing/free-plan)
+allows three services and does not support custom domains on containers.
+Keep Hobby until the service count, storage, domain and monthly usage
+requirements have been addressed.
 
 > Note: the LLM provider bill (Anthropic/OpenAI/Google, per Phase 7) is
 > **separate** and usage-based per token. At real generation volume it can
@@ -183,7 +213,7 @@ A few things specific to **this** launch, on top of the handbook:
    ```
    You'll come back and add your real domain in Phase 5.
 
-   **Cost lever — set `WEB_CONCURRENCY=1` on the `backend` service.** Railway
+   **Check that the `backend` service runs with `WEB_CONCURRENCY=1`.** Railway
    bills mostly on **resident memory**, and each API worker is a full copy of
    the app in RAM. At pre-launch traffic one async worker is plenty (it serves
    many concurrent requests on one event loop), so this roughly halves the
@@ -200,7 +230,7 @@ A few things specific to **this** launch, on top of the handbook:
 4. **`FRONTEND_URL`** — same story, set a placeholder for now
    (`https://placeholder.example.com` is fine), you'll fix it in Phase 5.
 
-5. This app also needs **two worker processes**, not just the web service —
+5. The standard deployment uses **two worker processes** alongside the web service —
    `worker` (bulk jobs + durable paid LLM generation) and `worker-fast`
    (billing + PR-check jobs). Create both now:
    - Create the backend service as the handbook describes, then duplicate it
