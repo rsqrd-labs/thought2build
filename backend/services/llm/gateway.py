@@ -7,8 +7,10 @@ import logging
 import os
 import time as _time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
@@ -22,7 +24,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_REGISTRY: dict[str, type] = {}
+
+def _lazy_adapter(module: str, name: str) -> Callable[..., "BaseLLMAdapter"]:
+    """Import the selected SDK only on a cache miss, after the circuit check."""
+
+    def create(*args: Any, **kwargs: Any) -> "BaseLLMAdapter":
+        return getattr(import_module(module), name)(*args, **kwargs)
+
+    return create
+
+
+# Keep the module allowlist independent of caller-supplied provider names.
+_REGISTRY = {
+    "anthropic": _lazy_adapter("services.llm.anthropic_adapter", "AnthropicAdapter"),
+    "google": _lazy_adapter("services.llm.google_adapter", "GoogleAdapter"),
+    "openai": _lazy_adapter("services.llm.openai_adapter", "OpenAIAdapter"),
+    "openrouter": _lazy_adapter("services.llm.openrouter_adapter", "OpenRouterAdapter"),
+}
 _PROVIDER_KEY_SETTINGS = {
     "anthropic": ("ANTHROPIC_API_KEY", "anthropic_api_key"),
     "openai": ("OPENAI_API_KEY", "openai_api_key"),
@@ -52,10 +70,6 @@ _INSTANCES: OrderedDict[tuple[str, str, str, str], tuple["BaseLLMAdapter", float
 # reservation indefinitely even if the per-request httpx.Timeout is somehow
 # bypassed (e.g. chunked-transfer never terminates).  H-6 — T-182.
 _WALL_CLOCK_TIMEOUT = 360.0  # seconds
-
-
-def _register(provider: str, cls: type) -> None:
-    _REGISTRY[provider] = cls
 
 
 def get_llm(
@@ -333,18 +347,3 @@ def _provider_api_key(provider: str) -> str:
 
 def _secret_fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
-
-
-def _load_adapters() -> None:
-    from services.llm.anthropic_adapter import AnthropicAdapter
-    from services.llm.google_adapter import GoogleAdapter
-    from services.llm.openai_adapter import OpenAIAdapter
-    from services.llm.openrouter_adapter import OpenRouterAdapter
-
-    _register("anthropic", AnthropicAdapter)
-    _register("openai", OpenAIAdapter)
-    _register("google", GoogleAdapter)
-    _register("openrouter", OpenRouterAdapter)
-
-
-_load_adapters()

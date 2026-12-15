@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -206,3 +209,43 @@ async def test_openai_adapter_complete_returns_string() -> None:
         result = await adapter.complete("sys", "user", 100)
 
     assert result == "Done"
+
+
+@pytest.mark.parametrize(
+    "provider,sdk",
+    [
+        ("anthropic", "anthropic"),
+        ("google", "google.genai"),
+        ("openai", "openai"),
+        ("openrouter", "openai"),
+    ],
+)
+def test_idle_process_loads_only_requested_sdk(provider, sdk):
+    # Pytest imports provider SDKs during collection. Use a clean interpreter
+    # with the API and idle worker cron imports to catch accidental eager loads.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sys
+import main, worker
+from services.llm.cost_registry import PROVIDER_CAPABILITY_REGISTRY
+from services.llm import generation_estimates, get_llm
+from services.evals import eval_batch
+from services import billing_worker
+from services.integrations import github_reconcile
+
+provider, sdk = sys.argv[1:]
+sdks = {"anthropic", "google.genai", "openai"}
+assert not sdks.intersection(sys.modules), sdks.intersection(sys.modules)
+os.environ[provider.upper() + "_API_KEY"] = "dummy"
+get_llm(provider, next(iter(PROVIDER_CAPABILITY_REGISTRY[provider]["models"])))
+assert sdks.intersection(sys.modules) == {sdk}, sdks.intersection(sys.modules)
+""",
+            provider,
+            sdk,
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
