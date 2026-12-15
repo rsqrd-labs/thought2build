@@ -167,3 +167,54 @@ async def test_recover_multiple_stuck_stages() -> None:
     assert mock_refund.await_count == 2
     calls = {c.args[1] for c in mock_refund.await_args_list}
     assert calls == {ledger_id1, ledger_id2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker,delegate,present,expected_delays",
+    [
+        (False, False, True, [10, 10]),
+        (True, False, False, [0, 10]),
+        (False, True, False, [0, 10]),
+        (False, True, True, [0, 660, 10]),
+    ],
+)
+async def test_recovery_ownership_and_worker_loss(
+    monkeypatch, worker, delegate, present, expected_delays
+):
+    import asyncio
+
+    from services.pipeline import recovery_service as recovery
+
+    redis = AsyncMock()
+    redis.exists.side_effect = [present, False]
+    redis.set.return_value = True
+    monkeypatch.setattr(recovery.settings, "delegate_generation_recovery", delegate)
+    monkeypatch.setattr(recovery, "get_shared_redis", lambda: redis)
+    cycle = AsyncMock(return_value=0)
+    monkeypatch.setattr(recovery, "run_recovery_cycle", cycle)
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        if len(delays) == len(expected_delays):
+            raise asyncio.CancelledError()
+        if seconds == 660:
+            # No lock attempts or DB work from the API while delegated.
+            redis.set.assert_not_awaited()
+            cycle.assert_not_awaited()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await recovery.run_recovery_loop(worker=worker)
+    assert delays == expected_delays
+    if worker:
+        redis.set.assert_any_await(
+            recovery._RECOVERY_WORKER_KEY, "1", ex=recovery._RECOVERY_WORKER_TTL
+        )
+    if not delegate:
+        redis.exists.assert_not_awaited()
+    redis.set.assert_any_await(
+        recovery._RECOVERY_LOCK_KEY, "1", nx=True, ex=recovery._RECOVERY_LOCK_TTL
+    )
+    cycle.assert_awaited_once()

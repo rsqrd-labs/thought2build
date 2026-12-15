@@ -12,6 +12,7 @@ from arq.worker import Worker, create_worker
 
 import worker
 from database import async_engine, get_shared_redis
+from services.pipeline.recovery_service import run_recovery_loop
 
 
 async def _serve_lane(lane: Worker) -> None:
@@ -29,6 +30,8 @@ async def run() -> None:
     worker._initialize_process()
     try:
         async with asyncio.TaskGroup() as group:
+            # Independent of ARQ job slots, even when both queues are full.
+            group.create_task(run_recovery_loop(worker=True), name="stage-recovery")
             for settings in (worker.WorkerSettings, worker.FastWorkerSettings):
                 lane = create_worker(
                     settings,

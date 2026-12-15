@@ -34,6 +34,8 @@ async def test_combined_worker_preserves_lanes_and_stops_together(monkeypatch, s
         lane.close = AsyncMock()
         return lane
 
+    recovery = AsyncMock()
+    monkeypatch.setattr(combined_worker, "run_recovery_loop", recovery)
     init = Mock()
     pool = AsyncMock()
     client = AsyncMock()
@@ -66,6 +68,7 @@ async def test_combined_worker_preserves_lanes_and_stops_together(monkeypatch, s
             error.value.exceptions[0],
             ConnectionError if stop == "failure" else RuntimeError,
         )
+    recovery.assert_awaited_once_with(worker=True)
     init.assert_called_once()
     for lane in lanes.values():
         lane.close.assert_awaited_once()
