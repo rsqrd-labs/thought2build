@@ -487,6 +487,7 @@ async def test_cost_metrics_and_logs_exclude_prompt_and_output_content() -> None
         cache_hit=True,
         cross_provider_fallback=True,
     )
+    wrapped.set_request_context(generation_run_id="run-123", chunk_key="product-scope")
     mock_client = _mock_langfuse()
 
     with (
@@ -520,6 +521,9 @@ async def test_cost_metrics_and_logs_exclude_prompt_and_output_content() -> None
     assert finished_fields["elapsed_ms"] >= 0
 
     log_fields = logs_by_event["llm.cost_recorded"].kwargs
+    assert log_fields["generation_run_id"] == "run-123"
+    assert log_fields["chunk"] == "product-scope"
+    assert log_fields["provider_request_id"] == started_fields["provider_request_id"]
     assert log_fields["provider"] == "openai"
     assert log_fields["model_tier"] == "mini"
     assert log_fields["operation"] == "refine.focused"

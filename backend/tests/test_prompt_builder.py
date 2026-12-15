@@ -557,3 +557,11 @@ def test_section_aware_injection_increments_metric_when_keep_section_skipped(
     after = REGISTRY.get_sample_value(_SKIPPED_METRIC, labels) or 0.0
     assert after - before == 1.0
     # Generation fails before returning a prompt with a lost API contract.
+
+
+@pytest.mark.asyncio
+async def test_frozen_prompt_cannot_fall_back_to_live_dependencies():
+    workspace = _make_workspace()
+    workspace.stages = []
+    with pytest.raises(ValueError, match="Missing frozen dependency: spec"):
+        await build_prompt("plan", workspace, None, _FakeRedis())
