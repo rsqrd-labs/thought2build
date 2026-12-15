@@ -103,39 +103,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha || 'main' }}
           path: baseline
-      # Only a change to the prompt SOURCES can change what the pipeline
-      # generates, so only such a change needs live candidate evidence. This
-      # job's path filter is deliberately much wider than that (all of
-      # services/pipeline, services/llm, config.py, worker.py), which is the
-      # right question for "might this be prompt-affecting?" but the wrong
-      # trigger for a gate that hard-fails when provider secrets are absent: a PR
-      # touching only, say, the GitHub export orchestrator would then be blocked
-      # with no green path available to it.
-      #
-      # Compared with git against the PR's OWN base sha — not `origin/main`,
-      # which is not the base of a stacked PR — and only over tracked content, so
-      # a stray __pycache__ or other untracked artifact in either tree cannot
-      # silently flip this to "changed" and re-block the PR. Outside a PR
-      # (workflow_dispatch) there is no base to compare, so the gate runs: the
-      # safe default is evidence required, never evidence skipped.
+      # Compare tracked sources with the actual PR base, including stacked PRs.
+      # A synchronized review-date and version update can leave the rendered
+      # text unchanged. Require byte equality outside those three assignments.
       - name: Detect prompt-source changes
         id: prompts
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ -z "$BASE_SHA" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "No PR base to compare against; requiring live candidate evidence."
-            exit 0
-          fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null || true
-          if git diff --quiet "$BASE_SHA" HEAD -- backend/prompts/; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Prompt sources identical to the PR base; skipping live generation."
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Prompt sources changed; live candidate evidence is required."
-          fi
+          python3 harness/prompt_eval/source_changes.py "$BASE_SHA" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         if: steps.prompts.outputs.changed == 'true'
         with:
