@@ -75,6 +75,50 @@ The API defaults to one Gunicorn worker on Railway. An explicit
 to each provider can take longer. Imported libraries stay in memory until
 the process restarts.
 
+### Compact deployment on Railway
+
+For a pre-launch app that needs an always-available API, use the existing
+PostgreSQL and Redis services with one application service. Keep both
+persistent volumes, the existing backups, private networking and the API
+domain. The app runs one Uvicorn server, one recovery loop and both ARQ
+consumers in the same Python process. It must stay awake to process jobs.
+The separate sleeping API option below may cost less if it sleeps most
+of the day.
+
+1. Record the current config paths, replica counts, start commands and
+   pool settings. Drain paid jobs. Ensure the API has the environment
+   variables used by both workers and points to the same database and
+   Redis instance.
+2. Deploy the backend with `/backend/railway.compact.json` as its Railway
+   config file. It uses `sh entrypoint.sh --prepare-only` before deploy
+   and `sh entrypoint.sh --compact` at startup. Use one replica. This
+   profile bypasses Gunicorn and ignores `WEB_CONCURRENCY`. Unless already
+   set, `DB_POOL_SIZE=1` and `DB_MAX_OVERFLOW=9` retain one connection
+   between bursts and allow up to ten simultaneous checkouts.
+3. Confirm both `worker.started` entries in the API logs, a healthy
+   `/health` response and fresh generation heartbeats. After checking for
+   active jobs, stop the separate worker deployments and prevent their
+   automatic redeployment. Keep the worker service definitions for rollback.
+   Verify both queues drain, then exercise sign-in, generation and a test
+   billing webhook with the compact process alone.
+4. Check `railway metrics --all --since 1d` and `railway usage projects`
+   after a day of representative traffic. Include other environments and
+   projects in the workspace total. At $10 per GB-month, a 30-day average
+   of 0.4 GB across all services leaves about $1 for CPU, storage and
+   egress. Aim below $4.50 in projected usage for margin. A usage alert
+   does not stop services. Hobby still bills its $5 minimum.
+   See [Railway pricing](https://docs.railway.com/pricing).
+
+Both queues retain separate job slots. Polling once per second can add
+up to half a second to pickup compared with the separate workers. A CPU
+stall, deployment or crash can affect HTTP and billing together. If a
+queue consumer fails, the HTTP server exits so Railway can restart the
+whole process. Return to separate workers before sustained traffic.
+
+To roll back, restore the prior worker deployments first and verify their
+heartbeats. Drain active jobs before restoring the prior API config and
+pool settings. No storage moves or schema changes are needed.
+
 ### Optional low-traffic deployment
 
 The standard setup in Phase 1 keeps separate worker processes. For an idle
