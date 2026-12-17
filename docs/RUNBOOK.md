@@ -2385,20 +2385,12 @@ types in every environment:
 - **docker-compose:** `worker` and `worker-fast`.
 - **Procfile (Railway/etc.):** `worker` and `worker_fast`.
 
-For Railway, provision three services named `backend`, `worker`, and
-`worker-fast`, all rooted at `/backend`. Set each service's
-**Config File Path**
-explicitly (Railway config paths are repository-absolute):
-
-| Service | Config File Path |
-|---|---|
-| `backend` | `/backend/railway.json` |
-| `worker` | `/backend/railway.worker.json` |
-| `worker-fast` | `/backend/railway.worker-fast.json` |
-
-All three services must auto-deploy the same successful `main` commit. The API
-config calls `entrypoint.sh`, preserving migrate → seed templates → Gunicorn;
-worker configs intentionally run neither migrations nor template seeding.
+Railway runs both queue consumers and the API in one compact backend.
+The [production IaC runbook](../.railway/README.md) covers changes,
+verification and rollback to separate workers. Only the backend follows
+`main`. Both standalone worker services should be offline in compact mode.
+Verify both `worker.started` events, the generation heartbeat and queue
+progress after each rollout.
 
 A missing/stalled fast worker surfaces as:
 `thought2build_worker_queue_oldest_age_seconds{queue="arq:queue:fast"}` climbing, and

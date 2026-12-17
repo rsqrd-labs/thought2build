@@ -1,0 +1,8 @@
+{
+  "name": "thought2build-infrastructure",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": { "test": "node --test railway.test.mjs" },
+  "dependencies": { "railway": "3.25.0" }
+}

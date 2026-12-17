@@ -85,12 +85,12 @@ consumers in the same Python process. It must stay awake to process jobs.
 The separate sleeping API option below may cost less if it sleeps most
 of the day.
 
-1. Record the current config paths, replica counts, start commands and
+1. Record the current IaC revision, replica counts, start commands and
    pool settings. Drain paid jobs. Ensure the API has the environment
    variables used by both workers and points to the same database and
    Redis instance.
-2. Deploy the backend with `/backend/railway.compact.json` as its Railway
-   config file. It uses `sh entrypoint.sh --prepare-only` before deploy
+2. Follow the [Railway IaC runbook](../.railway/README.md) to plan and
+   apply the compact definition. It uses `sh entrypoint.sh --prepare-only` before deploy
    and `sh entrypoint.sh --compact` at startup. Use one replica. This
    profile bypasses Gunicorn and ignores `WEB_CONCURRENCY`. Unless already
    set, `DB_POOL_SIZE=1` and `DB_MAX_OVERFLOW=9` retain one connection
@@ -126,11 +126,11 @@ app, use one API, one combined worker, Postgres and Redis. Keep both data
 services and the combined worker awake. Check service memory and CPU in
 Railway Usage before the switch and after a full day with similar traffic.
 
-1. Record existing config paths and start commands. Confirm the API has one
+1. Record the current IaC revision and start commands. Confirm the API has one
    replica and `WEB_CONCURRENCY` is unset or `1`. Keep the existing API
    running during the worker switch. Drain active generation and billing
    jobs first.
-2. Point the bulk worker at `/backend/railway.worker-combined.json` using
+2. Set the bulk worker start command to `.venv/bin/python -m combined_worker` using
    the existing backend image and credentials for both queues. Check for
    both `worker.started` log entries and a refreshing
    `worker:heartbeat:recovery` key in Redis. The two ARQ consumers retain
@@ -141,8 +141,9 @@ Railway Usage before the switch and after a full day with similar traffic.
    generation smoke test. Only then stop the standalone fast worker and
    prevent automatic deployments from starting it again. Verify the fast
    queue still drains with the combined worker alone.
-4. To allow the API to sleep, point it at `/backend/railway.api-idle.json`
-   and redeploy. Migrations and template seeding run in the pre-deploy
+4. To allow the API to sleep, use `sh entrypoint.sh --serve-only`, set
+   `sleepApplication: true` and retain the compact pre-deploy command.
+   Review the IaC plan, update the deployment tests and redeploy. Migrations and template seeding run in the pre-deploy
    step. Waking starts Gunicorn directly. The worker runs the same locked
    recovery loop even when all job slots are busy. At startup the API
    checks the recovery heartbeat and takes over if it is absent. While
@@ -154,9 +155,10 @@ Railway Usage before the switch and after a full day with similar traffic.
    it awake. Check cold-start latency, sign-in, generation and incoming
    webhooks after waking. See [Railway Serverless](https://docs.railway.com/deployments/serverless).
 
-To roll back, restore `/backend/railway.json` first so the API resumes local
-recovery polling. Restore `/backend/railway.worker-fast.json` and verify it
-is draining before returning the bulk worker to `/backend/railway.worker.json`.
+To roll back to split services, restore the standard API entrypoint
+(`sh entrypoint.sh`, without a pre-deploy command or sleeping). Restore
+the standalone fast worker and verify it drains before restoring the
+bulk worker's original command from the IaC definition.
 Use separate processes again when latency or fault isolation matters.
 No schema or queue migration is required.
 
@@ -257,49 +259,17 @@ A few things specific to **this** launch, on top of the handbook:
    ```
    You'll come back and add your real domain in Phase 5.
 
-   **Check that the `backend` service runs with `WEB_CONCURRENCY=1`.** Railway
-   bills mostly on **resident memory**, and each API worker is a full copy of
-   the app in RAM. At pre-launch traffic one async worker is plenty (it serves
-   many concurrent requests on one event loop), so this roughly halves the
-   `backend` service's memory bill for free. Set on `backend` only (workers
-   ignore it):
-   ```
-   WEB_CONCURRENCY=1
-   ```
-   Trade-off to know: with one worker there's no in-process redundancy — a
-   crash is a brief outage until it respawns, and a deploy restart has no second
-   worker to cover the swap. That's fine solo/pre-launch. **Bump it back to `2`
-   the day real traffic arrives** (see Phase 12).
+   Compact mode runs one Uvicorn process and ignores `WEB_CONCURRENCY`.
+   For a separate Gunicorn API, start with one worker.
 
 4. **`FRONTEND_URL`** — same story, set a placeholder for now
    (`https://placeholder.example.com` is fine), you'll fix it in Phase 5.
 
-5. The standard deployment uses **two worker processes** alongside the web service —
-   `worker` (bulk jobs + durable paid LLM generation) and `worker-fast`
-   (billing + PR-check jobs). Create both now:
-   - Create the backend service as the handbook describes, then duplicate it
-     twice (or add two more "GitHub Repo" services from the same repo),
-     rooted at `backend` the same way.
-   - On each of the three services, set **Settings → Config-as-code → Config
-     File Path** explicitly:
-
-     | Service name | Config File Path |
-     |---|---|
-     | `backend` | `/backend/railway.json` |
-     | `worker` | `/backend/railway.worker.json` |
-     | `worker-fast` | `/backend/railway.worker-fast.json` |
-
-   - Copy the **same environment variables** onto both worker services
-     as you set on `backend` (Railway's "Variable References" / "Shared
-     Variables" feature can do this in one place — use it if offered, it
-     saves you from keeping three copies in sync).
-   - Only the `backend` service needs **Generate Domain** (Phase 1, step 14
-     in the handbook) — workers don't serve HTTP traffic.
-
-6. After all three services deploy, confirm all three show a healthy
-   deployment in the **Deployments** tab (not just `backend`) — a missing
-   `worker-fast` or `worker` is easy to overlook. Without `worker`, paid
-   generation jobs queue but never run.
+5. Follow the [compact deployment steps](#compact-deployment-on-railway).
+   Only the backend needs a public domain. The standalone worker definitions
+   are for rollback. Keep their variables in sync without deploying them.
+6. Check the backend health endpoint, both queue consumers and a fresh
+   generation heartbeat. The two standby services should be offline.
 
 7. **Cost levers on the Postgres database** (both safe, do them now while the
    DB is empty):
@@ -314,12 +284,8 @@ A few things specific to **this** launch, on top of the handbook:
      (~$1–2/mo) — skip it if the plugin doesn't expose tuning; **never** trim it
      so far the DB can't serve the smoke test in Phase 10.
 
-**✅ You should now have:** three Railway services (`backend`, `worker`, and
-`worker-fast`) all deployed successfully,
-`WEB_CONCURRENCY=1` set on `backend`,
-the Postgres volume at 1 GB, and
-`https://<your-railway-backend-url>/health` returning
-`{"status":"ok",...}` in your browser.
+**Expected state** is one compact backend with a healthy `/health`
+endpoint, PostgreSQL and Redis online and both standalone workers offline.
 
 ---
 
