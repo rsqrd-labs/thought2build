@@ -111,13 +111,13 @@ you merge to `main`.
 | Redis | Yes | Stores login sessions, rate-limit counters, and stage cache |
 | Google OAuth | Yes | User sign-in ("Sign in with Google") |
 | Anthropic / OpenAI / Google Gemini | At least one | LLM generation — you need a key for whichever provider(s) you want to offer |
-| Railway | Production | Hosts `backend` plus the `worker` and `worker-fast` arq services, PostgreSQL, and Redis — see [Step 1](#step-1--set-up-railway-backend--databases); all three app services are required |
+| Railway | Production | Hosts `backend` plus the `worker` and `worker-fast` arq services, PostgreSQL, and Redis — see [Step 1](#step-1--set-up-railway-backend--databases); compact mode runs both queues in the backend |
 | Vercel | Production | Hosts the frontend website (the SPA) — and, separately, the marketing zone |
 | GitHub Actions secrets | Production | Lets the automated pipeline deploy to Railway and Vercel |
 | Marketing Vercel project | Optional | Second Vercel project rooted at `apps/marketing` — the SEO/GEO content site on the apex domain (issue #18). Skip until you launch organic/answer-engine acquisition. |
 | Sanity | Optional | Hosted CMS that holds the marketing content (guides, use-cases, comparisons, templates, demos). Fetched at build time. Required only if you run the marketing zone with real content. |
 | GitHub OAuth App | Optional | Legacy (Phase 13) GitHub export integration — lets users push spec/plan/tasks to a GitHub repo as files + issues, one-shot. Leave blank to disable. |
-| GitHub App | Optional | Phase 21 bidirectional "living system of record" — issues sync back to task status, PRs, webhooks, Projects board. Supersedes the OAuth App above when configured; requires the `worker`/`worker-fast` services. Leave blank to disable. |
+| GitHub App | Optional | Phase 21 bidirectional "living system of record" — issues sync back to task status, PRs, webhooks, Projects board. Supersedes the OAuth App above when configured; requires both queue consumers. Leave blank to disable. |
 | Payments (Lemon Squeezy or Razorpay) | Optional | Paid credit packs, gated by the `PAYMENTS_ENABLED` master switch + `PAYMENT_PROVIDER` selector (issue #44). Leave `PAYMENTS_ENABLED=false` to launch with checkout off. |
 | Sentry | Optional | Error reporting if something breaks in production |
 | Grafana OTLP | Optional | Distributed tracing (advanced observability) |
@@ -405,9 +405,8 @@ Common errors:
 This supersedes the OAuth App above: instead of a one-shot export, closing a
 task's GitHub issue (or merging its PR) flips that task to **done** inside
 Thought2Build, and pushes/reconciliation/backfill all run as durable background
-jobs. It requires the `worker` and `worker-fast` Railway services from
-[Step 1](#step-1--set-up-railway-backend--databases) — nothing processes GitHub
-webhooks or PR checks without them.
+jobs. Both queue consumers run in the compact backend described in
+[Step 1](#step-1--set-up-railway-backend--databases).
 
 **How to set up the GitHub App:**
 
@@ -475,7 +474,7 @@ Common errors:
   GitHub org/account that installed the app.
 - Webhooks never arrive / `worker-fast` looks idle: confirm the Callback and
   Webhook URLs point at the **backend** domain, not the frontend, and that
-  both `worker` and `worker-fast` services are deployed and green in Railway.
+  both queue consumers started in the backend deployment logs.
 - Backend refuses to start in production: one of `GITHUB_APP_PRIVATE_KEY`,
   `GITHUB_APP_WEBHOOK_SECRET`, `GITHUB_APP_CLIENT_ID`, or
   `GITHUB_APP_CLIENT_SECRET` is blank while `GITHUB_APP_ID`/`GITHUB_APP_SLUG`
@@ -793,9 +792,11 @@ first time. Work through these steps in order.
 
 ### Step 1 — Set up Railway (backend + databases)
 
-Railway will host the FastAPI server, **two arq worker processes**, PostgreSQL,
-and Redis. All three application services (`backend`, `worker`, `worker-fast`)
-are required: the bulk worker also owns durable paid LLM runs.
+Railway hosts FastAPI, both ARQ queues, PostgreSQL and Redis. In production
+the API and both consumers share one process. For the existing production
+project, use the [Railway runbook](../.railway/README.md). The checked-in
+project ID and domain belong to that project. Adapt them before provisioning
+a separate installation.
 
 **Create a project:**
 
@@ -814,26 +815,16 @@ are required: the bulk worker also owns durable paid LLM runs.
 6. Click **Add a service** → **Database** → **Add Redis**.
 7. Click the Redis tile → **Connect** tab → copy the **Private URL**.
 
-**Add the three backend services (`backend`, `worker`, `worker-fast`):**
+**Configure the application services**
 
-8. Click **Add a service** → **GitHub Repo**, connect Railway to your GitHub
-   account if prompted, then select this repository. Name this service
-   `backend`.
-9. Repeat step 8 **two more times** — for `worker` and `worker-fast` — each
-   pointing at the same GitHub repository.
-10. On **all three** services, set **Settings → Config-as-code → Config File
-    Path** explicitly (this is what tells Railway which process each service
-    runs — the `startCommand` differs per service):
-
-    | Service name | Config File Path |
-    | --- | --- |
-    | `backend` | `/backend/railway.json` |
-    | `worker` | `/backend/railway.worker.json` |
-    | `worker-fast` | `/backend/railway.worker-fast.json` |
-
-    (You do **not** need to set a Root Directory separately — each config file
-    already points at `backend/`.)
-11. Railway may start a first build on each automatically — that is fine.
+8. Connect the GitHub repository to Railway. Use `/backend` as the root.
+9. Review the application partial in `.railway/railway.ts` and follow the
+   [plan and apply steps](../.railway/README.md). Keep legacy Config File
+   paths empty. Variables and storage are managed separately.
+10. Only `backend` should follow `main` with Wait for CI. The rollback
+    services `worker` and `worker-fast` have no branch trigger.
+11. Check for automatic initial deployments and stop standalone workers
+    after verifying both queue consumers on the configured backend.
 
 **Set environment variables on the backend service:**
 
@@ -876,13 +867,10 @@ are required: the bulk worker also owns durable paid LLM runs.
     | `ENCRYPTION_MASTER_KEY` | Generated below |
     | `CSRF_SECRET` | Generated below |
     | `METRICS_TOKEN` | Generated below |
-    | `WEB_CONCURRENCY` | Optional cost lever — `1` keeps `backend` to a single async worker (roughly halves its memory bill) at pre-launch traffic; bump to `2` once real traffic arrives. Workers ignore this variable. |
+    | `WEB_CONCURRENCY` | Only used by the separate Gunicorn API. Compact mode uses one Uvicorn process. |
 
-14. Copy the **same environment variables** onto both worker services
-    (Railway's "Variable References" / "Shared
-    Variables" feature can do this in one place — use it if offered instead of
-    keeping three copies in sync by hand). Only `backend` needs
-    `WEB_CONCURRENCY`; workers ignore it either way.
+14. Keep the two standby workers' variables synchronized via Railway
+    references for rollback. Verify they remain offline after changes.
 
 **Generate the JWT key pair** (run this on your local machine):
 
@@ -923,16 +911,10 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
     `https://thought2build-backend-production.up.railway.app`. Copy it — you need
     it for Vercel. Worker services don't serve HTTP traffic, so skip this for them.
 
-16. Check the **Deployments** tab and confirm **all three services** —
-    `backend`, `worker`, and `worker-fast` — started
-    successfully, not just `backend`. Visit `https://your-railway-url/health` — you should see
-    `{"status":"ok","version":"1.0.0"}`.
-
-> **If the deployment fails:** go to the **Deployments** tab, click the failed
-> deploy, and read the build/runtime logs. The most common issues are a missing
-> environment variable or a wrong `DATABASE_URL` format. A worker
-> deploy failing on the `Config File Path` step usually means step 10 above
-> wasn't set correctly for that service.
+16. Verify `https://your-railway-url/health` returns HTTP 200 and look for
+    two `worker.started` entries in the backend logs. Verify both queues
+    process jobs. If startup fails, check the deployment logs, variable
+    references and pre-deploy command.
 
 ---
 
@@ -985,20 +967,11 @@ Actions.
 
 - Three Vercel identifiers (token, org ID, project ID)
 
-**Railway needs no token — it deploys itself.** The `backend`, `worker`, and
-`worker-fast` services are each connected to this
-repo's `main` branch with
-**Auto deploys when pushed to GitHub** *and* **Wait for CI** enabled (service →
-**Settings** → **Source**), so Railway builds them once this workflow goes green.
-CI therefore contains **no** `railway up` step and no `RAILWAY_TOKEN`.
-
-> Do not re-add a `railway up` step. Each service resolves its root directory
-> (`/backend`) and its config file (`/backend/railway.json`,
-> `railway.worker.json`, or `railway.worker-fast.json`) *relative to the repo root*,
-> so `railway up ./backend --path-as-root` — which makes the backend folder the
-> snapshot root — fails initialization with
-> `service config at '/backend/railway.json' not found`. It would also
-> double-build every push alongside the GitHub trigger.
+**Railway code deployments** use the GitHub integration. Only the compact
+backend tracks `main` with Wait for CI. Leave worker auto-deploys disabled.
+CI tests the [infrastructure definition](../.railway/README.md) offline.
+Apply infrastructure changes separately after reviewing the production
+plan. No Railway token or `railway up` step is needed in CI.
 
 **Get Vercel credentials:**
 
@@ -1036,8 +1009,8 @@ CI therefore contains **no** `railway up` step and no `RAILWAY_TOKEN`.
 
 5. Push any small change to `main`. Watch the **Actions** tab in GitHub — the run
    should end with the `Deploy` job pushing the SPA (and marketing) to Vercel.
-   Railway's three services pick the same commit up on their own once the run is
-   green; watch them in the Railway dashboard's **Deployments** tab.
+   The compact backend picks up backend changes after CI passes. Watch
+   its **Deployments** tab in Railway.
 
 ---
 

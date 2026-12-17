@@ -91,6 +91,13 @@ jobs:
         id: filter
         with:
           filters: |
+            railway:
+              - '.railway/**'
+              - 'railway.json'
+              - 'railway.toml'
+              - 'backend/railway.json'
+              - 'backend/railway.toml'
+              - '.github/workflows/ci.yml'
             backend:
               - 'backend/**'
               - 'harness/**'
@@ -115,6 +122,19 @@ jobs:
               - 'backend/uv.lock'
               - 'backend/entrypoint.sh'
               - '.github/workflows/ci.yml'
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: steps.filter.outputs.railway == 'true'
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Check Railway service configuration
+        if: steps.filter.outputs.railway == 'true'
+        working-directory: .railway
+        run: |
+          npm ci --ignore-scripts
+          npm test
 
       # Merging a PR ran the full suite twice: once on `pull_request`, then
       # again on the resulting `push` to main against byte-identical code. This
@@ -893,19 +913,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Railway (backend + worker + worker-fast) is NOT deployed from here. All
-      # three services are connected to `main` with
-      # "Auto deploys when pushed to GitHub" + "Wait for CI" enabled, so Railway
-      # builds each service itself once this workflow goes green. Each service
-      # also carries config-as-code (`/backend/railway.json`,
-      # `railway.worker.json`, and `railway.worker-fast.json`) plus root directory
-      # `/backend`, all resolved *relative to the repo root* — which is exactly
-      # why the old `railway up ./backend --path-as-root` step could never work:
-      # it uploaded the backend folder AS the snapshot root, so Railway looked
-      # for `/backend/railway.json` inside it and failed initialization. Do not
-      # re-add a `railway up` step; it would also double-build every push
-      # alongside the GitHub trigger. Ops (manual redeploy, rollback) is the
-      # Railway dashboard — see docs/RUNBOOK.md.
+      # Railway deploys the compact backend from main after CI. Standalone
+      # workers stay offline. IaC changes use the reviewed plan in .railway/README.md.
+      # Do not add a second deployment with railway up.
       # No `working-directory: frontend` here: the Vercel project's own Root
       # Directory setting is already "frontend", resolved relative to cwd. CI
       # previously set both, so the CLI looked for frontend/frontend and

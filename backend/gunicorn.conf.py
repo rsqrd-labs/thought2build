@@ -1,8 +1,7 @@
 """Gunicorn production config (F4 — scalability audit, docs/SCALABILITY_AUDIT.md).
 
-The single source of truth for how the API process is launched, referenced by
-``entrypoint.sh`` (the Docker image), ``Procfile`` (Railway/Heroku-style), and
-``railway.json`` so the worker count is configured in exactly one place.
+The default entrypoint and Procfile share this Gunicorn configuration.
+Railway compact mode runs Uvicorn directly and skips this file.
 
 Railway starts one API worker by default to limit idle memory. Other hosts
 retain two. Set WEB_CONCURRENCY explicitly for redundancy or more capacity.
