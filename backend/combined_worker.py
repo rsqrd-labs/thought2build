@@ -7,6 +7,8 @@ when CPU pressure or fault isolation matters.
 
 import asyncio
 import signal
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from arq.worker import Worker, create_worker
 
@@ -26,20 +28,31 @@ async def _serve_lane(lane: Worker) -> None:
         await lane.close()
 
 
+def start_lanes(
+    group: asyncio.TaskGroup,
+    *,
+    on_startup: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    poll_delay: float = 0.5,
+) -> None:
+    """Start both queue consumers under a single owner of shared resources."""
+    for settings in (worker.WorkerSettings, worker.FastWorkerSettings):
+        lane = create_worker(
+            settings,
+            handle_signals=False,
+            on_startup=on_startup or worker._start_lane,
+            on_shutdown=None,
+            poll_delay=poll_delay,
+        )
+        group.create_task(_serve_lane(lane), name=lane.queue_name)
+
+
 async def run() -> None:
     worker._initialize_process()
     try:
         async with asyncio.TaskGroup() as group:
             # Independent of ARQ job slots, even when both queues are full.
             group.create_task(run_recovery_loop(worker=True), name="stage-recovery")
-            for settings in (worker.WorkerSettings, worker.FastWorkerSettings):
-                lane = create_worker(
-                    settings,
-                    handle_signals=False,
-                    on_startup=worker._start_lane,
-                    on_shutdown=None,
-                )
-                group.create_task(_serve_lane(lane), name=lane.queue_name)
+            start_lanes(group)
     finally:
         # Both consumers have stopped using the shared clients.
         await worker.close_arq_pool()
